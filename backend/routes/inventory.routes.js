@@ -761,8 +761,32 @@ router.patch("/:id/restock", requireRole(["admin"]), async (req, res) => {
             ? parseFloat(selling_price)
             : oldPrice;
 
-        // Auto-generate batch number if none supplied
-        const cleanBatchNum = (batch_number || "").trim() || `BATCH-${currentPart.sku}-${Date.now().toString().slice(-6)}`;
+        if (batchCost < 0 || batchSellingPrice < 0) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ error: "Unit cost and selling price cannot be negative." });
+        }
+
+        // Preserve any legacy unbatched stock before inserting the restock batch (trigger sums all batches)
+        const existingBatchCountRes = await client.query(
+            "SELECT COUNT(*)::int AS batch_count FROM inventory_batches WHERE part_id = $1;",
+            [partId]
+        );
+        const existingStock = parseInt(currentPart.stock_quantity, 10) || 0;
+        if ((existingBatchCountRes.rows[0]?.batch_count || 0) === 0 && existingStock > 0) {
+            const legacyBatchNum = `INIT-${currentPart.sku || partId}`.slice(0, 50);
+            await client.query(
+                `INSERT INTO inventory_batches (
+                    part_id, batch_number, quantity_received, quantity_remaining,
+                    unit_cost, selling_price, received_date, notes
+                )
+                VALUES ($1, $2, $3, $3, $4, $5, CURRENT_TIMESTAMP, 'Migrated initial catalog stock');`,
+                [partId, legacyBatchNum, existingStock, oldCost, oldPrice]
+            );
+        }
+
+        // Auto-generate batch number if none supplied (clamp to VARCHAR(50))
+        const rawBatchNum = (batch_number || "").trim() || `BATCH-${currentPart.sku}-${Date.now().toString().slice(-6)}`;
+        const cleanBatchNum = rawBatchNum.slice(0, 50);
         const batchNotes = (notes || "").trim() || `Restocked +${qtyToAdd} units (Cost: $${batchCost.toFixed(2)}, Price: $${batchSellingPrice.toFixed(2)})`;
 
         // 2. Insert new batch into inventory_batches (Preserves old price on previous batches!)
