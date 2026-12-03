@@ -63,6 +63,21 @@ router.get("/", async (req, res) => {
     }
 });
 
+const normalizeHHMM = (raw) => {
+    const match = String(raw || "").trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+    if (!match) return null;
+    const h = parseInt(match[1], 10);
+    const m = parseInt(match[2], 10);
+    if (h < 0 || h > 24 || m < 0 || m > 59 || (h === 24 && m !== 0)) return null;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+};
+
+const toShiftMinutes = (hhmm, isEnd = false) => {
+    const [h, m] = hhmm.split(":").map(Number);
+    if (isEnd && h === 0 && m === 0) return 24 * 60;
+    return h * 60 + m;
+};
+
 // PUT /api/settings - Update workshop settings (Admin only)
 router.put("/", authenticateToken, requireRole(["admin"]), async (req, res) => {
     const {
@@ -76,78 +91,152 @@ router.put("/", authenticateToken, requireRole(["admin"]), async (req, res) => {
         recalculate_pending = false,
     } = req.body;
 
+    const client = await pool.connect();
     try {
-        // Validation for tax
-        const parsedTax = tax_percentage !== undefined ? parseFloat(tax_percentage) : 5.0;
-        if (isNaN(parsedTax) || parsedTax < 0 || parsedTax > 100) {
-            return res.status(400).json({ error: "Tax percentage must be a number between 0 and 100." });
+        await client.query("BEGIN");
+
+        const existingRes = await client.query("SELECT * FROM workshop_settings WHERE id = 1 FOR UPDATE;");
+        const existing = existingRes.rows[0] || {};
+
+        let parsedTax =
+            existing.tax_percentage !== null && existing.tax_percentage !== undefined
+                ? Number(existing.tax_percentage)
+                : 5.0;
+        if (tax_percentage !== undefined) {
+            if (tax_percentage === null || tax_percentage === "") {
+                await client.query("ROLLBACK");
+                return res.status(400).json({ error: "Tax percentage must be a number between 0 and 100." });
+            }
+            parsedTax = parseFloat(tax_percentage);
+            if (!Number.isFinite(parsedTax) || parsedTax < 0 || parsedTax > 100) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({ error: "Tax percentage must be a number between 0 and 100." });
+            }
         }
 
-        const cleanCode = (currency_code || "USD").trim().toUpperCase().slice(0, 10);
-        const cleanSymbol = (currency_symbol || cleanCode).trim().slice(0, 10);
-        const decimals = currency_decimals !== undefined ? Math.max(0, Math.min(4, parseInt(currency_decimals, 10))) : (cleanCode === 'OMR' || cleanCode === 'KWD' || cleanCode === 'BHD' ? 3 : 2);
-        const name = (workshop_name || "Precision Garage").trim().slice(0, 100);
+        const cleanCode =
+            currency_code !== undefined && currency_code !== null && String(currency_code).trim()
+                ? String(currency_code).trim().toUpperCase().slice(0, 10)
+                : (existing.currency_code || "USD");
+
+        const cleanSymbol =
+            currency_symbol !== undefined && currency_symbol !== null && String(currency_symbol).trim()
+                ? String(currency_symbol).trim().slice(0, 10)
+                : (existing.currency_symbol || cleanCode);
+
+        const defaultDecimals = cleanCode === "OMR" || cleanCode === "KWD" || cleanCode === "BHD" ? 3 : 2;
+        let decimals =
+            existing.currency_decimals !== null && existing.currency_decimals !== undefined
+                ? Math.max(0, Math.min(4, Number(existing.currency_decimals)))
+                : defaultDecimals;
+        if (currency_decimals !== undefined) {
+            if (currency_decimals === null || currency_decimals === "") {
+                decimals =
+                    existing.currency_decimals !== null && existing.currency_decimals !== undefined && currency_code === undefined
+                        ? Math.max(0, Math.min(4, Number(existing.currency_decimals)))
+                        : defaultDecimals;
+            } else {
+                const parsedDecimals = parseInt(currency_decimals, 10);
+                if (!Number.isInteger(parsedDecimals) || parsedDecimals < 0 || parsedDecimals > 4) {
+                    await client.query("ROLLBACK");
+                    return res.status(400).json({ error: "currency_decimals must be an integer between 0 and 4." });
+                }
+                decimals = parsedDecimals;
+            }
+        }
+
+        const name =
+            workshop_name !== undefined && workshop_name !== null && String(workshop_name).trim()
+                ? String(workshop_name).trim().slice(0, 100)
+                : (existing.workshop_name || "Precision Garage");
 
         // Validation for valuation_method
         let cleanValuation = null;
         if (valuation_method !== undefined && valuation_method !== null) {
             const v = String(valuation_method).toLowerCase().trim();
-            if (['fifo', 'lifo', 'normal'].includes(v)) {
+            if (["fifo", "lifo", "normal"].includes(v)) {
                 cleanValuation = v;
             } else {
+                await client.query("ROLLBACK");
                 return res.status(400).json({ error: "Valuation method must be one of: 'fifo', 'lifo', 'normal'." });
             }
         }
 
         // Validation for working_hours
         let cleanWorkingHours = null;
-        if (working_hours) {
-            if (typeof working_hours === "object") {
-                const shifts = Array.isArray(working_hours.shifts) ? [...working_hours.shifts] : [];
-                if (shifts.length === 0) {
-                    return res.status(400).json({ error: "At least one operating shift window must be specified." });
-                }
-
-                for (let i = 0; i < shifts.length; i++) {
-                    const s = shifts[i];
-                    if (!s.start || !s.end) {
-                        return res.status(400).json({ error: `Shift ${i + 1} must specify both a start time and an end time.` });
-                    }
-                    if (s.start >= s.end) {
-                        return res.status(400).json({ error: `Shift ${i + 1} (${s.label || 'Shift'}) end time (${s.end}) must be after start time (${s.start}).` });
-                    }
-                }
-
-                // Sort shifts chronologically
-                shifts.sort((a, b) => a.start.localeCompare(b.start));
-
-                // Check for overlapping shifts
-                for (let i = 0; i < shifts.length - 1; i++) {
-                    if (shifts[i].end > shifts[i + 1].start) {
-                        return res.status(400).json({
-                            error: `Shift '${shifts[i].label || i + 1}' (${shifts[i].start} - ${shifts[i].end}) overlaps with Shift '${shifts[i + 1].label || i + 2}' (${shifts[i + 1].start} - ${shifts[i + 1].end}). Shift intervals must be distinct.`,
-                        });
-                    }
-                }
-
-                const operating_days = Array.isArray(working_hours.operating_days) && working_hours.operating_days.length > 0
-                    ? working_hours.operating_days.map(Number).filter(d => d >= 1 && d <= 7)
-                    : [1, 2, 3, 4, 5, 6];
-
-                const slot_duration_minutes = parseInt(working_hours.slot_duration_minutes, 10) || 60;
-
-                cleanWorkingHours = {
-                    operating_days,
-                    slot_duration_minutes,
-                    shifts: shifts.map((s, idx) => ({
-                        id: s.id || `shift-${idx + 1}`,
-                        start: s.start,
-                        end: s.end,
-                        label: s.label || (idx === 0 ? "Morning Shift" : idx === 1 ? "Evening Shift" : `Shift ${idx + 1}`),
-                    })),
-                    daily_overrides: working_hours.daily_overrides || {},
-                };
+        if (working_hours !== undefined && working_hours !== null) {
+            if (typeof working_hours !== "object" || Array.isArray(working_hours)) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({ error: "working_hours must be an object." });
             }
+            const rawShifts = Array.isArray(working_hours.shifts) ? working_hours.shifts : [];
+            if (rawShifts.length === 0) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({ error: "At least one operating shift window must be specified." });
+            }
+
+            const normalizedShifts = [];
+            for (let i = 0; i < rawShifts.length; i++) {
+                const s = rawShifts[i] || {};
+                const paddedStart = normalizeHHMM(s.start);
+                const paddedEnd = normalizeHHMM(s.end);
+                if (!paddedStart || !paddedEnd) {
+                    await client.query("ROLLBACK");
+                    return res.status(400).json({
+                        error: `Shift ${i + 1} must specify valid HH:MM start and end times.`,
+                    });
+                }
+                if (toShiftMinutes(paddedStart, false) >= toShiftMinutes(paddedEnd, true)) {
+                    await client.query("ROLLBACK");
+                    return res.status(400).json({
+                        error: `Shift ${i + 1} (${s.label || "Shift"}) end time (${paddedEnd}) must be after start time (${paddedStart}).`,
+                    });
+                }
+                normalizedShifts.push({
+                    id: s.id || `shift-${i + 1}`,
+                    start: paddedStart,
+                    end: paddedEnd,
+                    label: s.label || (i === 0 ? "Morning Shift" : i === 1 ? "Evening Shift" : `Shift ${i + 1}`),
+                });
+            }
+
+            // Sort shifts chronologically after padding
+            normalizedShifts.sort((a, b) => toShiftMinutes(a.start) - toShiftMinutes(b.start));
+
+            // Check for overlapping shifts
+            for (let i = 0; i < normalizedShifts.length - 1; i++) {
+                if (toShiftMinutes(normalizedShifts[i].end, true) > toShiftMinutes(normalizedShifts[i + 1].start, false)) {
+                    await client.query("ROLLBACK");
+                    return res.status(400).json({
+                        error: `Shift '${normalizedShifts[i].label || i + 1}' (${normalizedShifts[i].start} - ${normalizedShifts[i].end}) overlaps with Shift '${normalizedShifts[i + 1].label || i + 2}' (${normalizedShifts[i + 1].start} - ${normalizedShifts[i + 1].end}). Shift intervals must be distinct.`,
+                    });
+                }
+            }
+
+            const operating_days =
+                Array.isArray(working_hours.operating_days) && working_hours.operating_days.length > 0
+                    ? working_hours.operating_days.map(Number).filter((d) => Number.isInteger(d) && d >= 1 && d <= 7)
+                    : (existing.working_hours?.operating_days || [1, 2, 3, 4, 5, 6]);
+
+            let slotDuration = existing.working_hours?.slot_duration_minutes || 60;
+            if (working_hours.slot_duration_minutes !== undefined && working_hours.slot_duration_minutes !== null && working_hours.slot_duration_minutes !== "") {
+                const parsedSlot = parseInt(working_hours.slot_duration_minutes, 10);
+                if (!Number.isInteger(parsedSlot) || parsedSlot < 5 || parsedSlot > 480) {
+                    await client.query("ROLLBACK");
+                    return res.status(400).json({ error: "slot_duration_minutes must be between 5 and 480 minutes." });
+                }
+                slotDuration = parsedSlot;
+            }
+
+            cleanWorkingHours = {
+                operating_days,
+                slot_duration_minutes: slotDuration,
+                shifts: normalizedShifts,
+                daily_overrides:
+                    working_hours.daily_overrides !== undefined
+                        ? working_hours.daily_overrides
+                        : (existing.working_hours?.daily_overrides || {}),
+            };
         }
 
         const updateQuery = `
@@ -173,7 +262,7 @@ router.put("/", authenticateToken, requireRole(["admin"]), async (req, res) => {
                 COALESCE(valuation_method, 'fifo') AS valuation_method,
                 updated_at;
         `;
-        const result = await pool.query(updateQuery, [
+        const result = await client.query(updateQuery, [
             parsedTax,
             cleanCode,
             cleanSymbol,
@@ -185,43 +274,50 @@ router.put("/", authenticateToken, requireRole(["admin"]), async (req, res) => {
 
         const updatedSettings = result.rows[0];
 
-        // Optionally recalculate pending invoices to match the newly set tax rate
+        // Optionally recalculate pending invoices to match the newly set tax rate and decimal precision
         let recalculatedCount = 0;
         if (recalculate_pending) {
-            const recalcResult = await pool.query(`
-                UPDATE invoice_data
-                SET 
-                    tax_percentage = $1,
-                    tax_amount = ROUND(subtotal * ($1 / 100.0), 2)
-                WHERE status = 'pending'
-                RETURNING invoice_id;
-            `, [parsedTax]);
+            const recalcResult = await client.query(
+                `UPDATE invoice_data
+                 SET 
+                     tax_percentage = $1,
+                     tax_amount = ROUND(subtotal * ($1 / 100.0), $2)
+                 WHERE status = 'pending'
+                 RETURNING invoice_id;`,
+                [parsedTax, decimals]
+            );
             recalculatedCount = recalcResult.rowCount;
         }
 
         // Audit Log
         try {
-            const shiftsDesc = cleanWorkingHours?.shifts 
-                ? ` Working shifts: ${cleanWorkingHours.shifts.map(s => `${s.start}-${s.end}`).join(", ")}.`
+            const shiftsDesc = cleanWorkingHours?.shifts
+                ? ` Working shifts: ${cleanWorkingHours.shifts.map((s) => `${s.start}-${s.end}`).join(", ")}.`
                 : "";
-            await pool.query(`
-                INSERT INTO audit_logs (staff_id, event_type, description, payload_json)
-                VALUES ($1, 'SETTINGS_UPDATED', $2, $3);
-            `, [
-                req.user?.staff_id || null,
-                `Admin updated workshop settings: VAT ${parsedTax}%, Currency ${cleanCode} (${cleanSymbol}).${shiftsDesc}${recalculatedCount > 0 ? ` Recalculated ${recalculatedCount} pending invoices.` : ''}`,
-                JSON.stringify({ updatedSettings, recalculated_invoices: recalculatedCount }),
-            ]);
+            await client.query(
+                `INSERT INTO audit_logs (staff_id, event_type, description, payload_json)
+                 VALUES ($1, 'SETTINGS_UPDATED', $2, $3);`,
+                [
+                    req.user?.staff_id || null,
+                    `Admin updated workshop settings: VAT ${parsedTax}%, Currency ${cleanCode} (${cleanSymbol}).${shiftsDesc}${recalculatedCount > 0 ? ` Recalculated ${recalculatedCount} pending invoices.` : ""}`,
+                    JSON.stringify({ updatedSettings, recalculated_invoices: recalculatedCount }),
+                ]
+            );
         } catch (auditErr) {
             console.warn("Notice: Audit log for settings failed:", auditErr.message);
         }
 
+        await client.query("COMMIT");
+
         // Clear all relevant caches
-        await deleteCachePattern("garage:cache:settings*");
-        await deleteCachePattern("garage:cache:bays*");
-        await deleteCachePattern("garage:cache:appointments*");
-        await deleteCachePattern("garage:cache:invoice*");
-        await deleteCachePattern("garage:cache:inventory*");
+        await Promise.all([
+            deleteCachePattern("garage:cache:settings*"),
+            deleteCachePattern("garage:cache:bays*"),
+            deleteCachePattern("garage:cache:appointments*"),
+            deleteCachePattern("garage:cache:schedules*"),
+            deleteCachePattern("garage:cache:invoice*"),
+            deleteCachePattern("garage:cache:inventory*"),
+        ]);
 
         res.json({
             success: true,
@@ -230,8 +326,11 @@ router.put("/", authenticateToken, requireRole(["admin"]), async (req, res) => {
             recalculatedCount,
         });
     } catch (err) {
+        await client.query("ROLLBACK");
         console.error("Error updating workshop settings:", err);
         res.status(500).json({ error: "Failed to update settings", details: err.message });
+    } finally {
+        client.release();
     }
 });
 
