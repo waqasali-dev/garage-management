@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Sidebar from './Sidebar';
 import CloseIcon from '@mui/icons-material/Close';
 import AddIcon from '@mui/icons-material/Add';
@@ -154,9 +154,18 @@ export default function Scheduling() {
     const [isEditSlotsLoading, setIsEditSlotsLoading] = useState(false);
     const [isSavingEditTask, setIsSavingEditTask] = useState(false);
 
+    const notificationTimerRef = useRef(null);
+
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
+
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4500);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 4500);
     };
 
     // Fetch Bays from API
@@ -244,7 +253,9 @@ export default function Scheduling() {
                 if (woJson.success && Array.isArray(woJson.data)) {
                     setWorkOrdersList(woJson.data);
                     const unscheduled = woJson.data.filter(
-                        (wo) => !wo.scheduled_start && wo.status !== 'completed' && wo.status !== 'cancelled'
+                        (wo) =>
+                            !wo.scheduled_start &&
+                            ['received', 'diagnosed', 'scheduled'].includes(wo.status)
                     );
                     setUnscheduledWorkOrders(unscheduled);
                 }
@@ -329,6 +340,10 @@ export default function Scheduling() {
             showNotification('Task Title and Date are required.', 'error');
             return;
         }
+        if (taskForm.start_time && taskForm.end_time && taskForm.start_time >= taskForm.end_time) {
+            showNotification('Task End Time must be after Start Time.', 'error');
+            return;
+        }
 
         setIsSubmitting(true);
         try {
@@ -407,9 +422,11 @@ export default function Scheduling() {
                 service_type: 'Diagnostics & Intake Service',
                 customer_notes: '',
             });
-            fetchSchedules();
-            fetchEligibleWorkOrders();
-            fetchBays();
+            await Promise.all([
+                fetchSchedules(),
+                fetchEligibleWorkOrders(),
+                fetchBays(),
+            ]);
         } catch (err) {
             showNotification(`Error: ${err.message}`, 'error');
         } finally {
@@ -465,9 +482,12 @@ export default function Scheduling() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ is_active: !bay.is_active }),
             });
+            const json = await res.json().catch(() => ({}));
             if (res.ok) {
                 showNotification(`Bay '${bay.bay_name}' status updated`, 'success');
-                fetchBays();
+                await fetchBays();
+            } else {
+                showNotification(json.error || 'Failed to update bay status', 'error');
             }
         } catch (err) {
             showNotification(`Error: ${err.message}`, 'error');
@@ -494,10 +514,9 @@ export default function Scheduling() {
             const res = await fetch(`${API_BASE_URL}/schedules/${taskId}`, {
                 method: 'DELETE',
             });
+            const json = await res.json().catch(() => ({}));
             if (res.ok) {
                 showNotification('Task deleted from schedule', 'info');
-                fetchSchedules();
-                fetchEligibleWorkOrders();
                 setSelectedBayDetails((prev) => {
                     if (!prev) return null;
                     return {
@@ -505,6 +524,9 @@ export default function Scheduling() {
                         tasks: prev.tasks.filter((t) => (t.task_id || t.id) !== taskId),
                     };
                 });
+                await Promise.all([fetchSchedules(), fetchEligibleWorkOrders(), fetchBays()]);
+            } else {
+                showNotification(json.error || 'Failed to delete scheduled task', 'error');
             }
         } catch (err) {
             showNotification(`Error: ${err.message}`, 'error');
@@ -557,6 +579,10 @@ export default function Scheduling() {
             showNotification('Bay, date, and time slot are required.', 'error');
             return;
         }
+        if (editTaskForm.start_time >= editTaskForm.end_time) {
+            showNotification('End time must be after start time.', 'error');
+            return;
+        }
 
         setIsSavingEditTask(true);
         try {
@@ -573,8 +599,7 @@ export default function Scheduling() {
 
             showNotification('🎉 Scheduled task updated successfully!', 'success');
             setIsEditTaskModalOpen(false);
-            fetchSchedules();
-            fetchEligibleWorkOrders();
+            await Promise.all([fetchSchedules(), fetchEligibleWorkOrders(), fetchBays()]);
         } catch (err) {
             showNotification(`Error: ${err.message}`, 'error');
         } finally {
@@ -742,7 +767,7 @@ export default function Scheduling() {
                                                                         : 'pending'
                                                                 }`}
                                                         >
-                                                            {task.priority.toUpperCase()}
+                                                            {(task.priority || 'standard').toUpperCase()}
                                                         </span>
                                                         <button
                                                             type="button"
@@ -824,7 +849,7 @@ export default function Scheduling() {
                                                 <div className="card-top">
                                                     <span className="wo-code font-mono">{item.work_order_id}</span>
                                                     <span className={`priority-badge ${item.status === 'diagnosed' ? 'car-badge-diagnosed' : 'car-badge-received'}`}>
-                                                        {item.status.toUpperCase()}
+                                                        {(item.status || 'received').toUpperCase()}
                                                     </span>
                                                 </div>
 
@@ -1099,7 +1124,7 @@ export default function Scheduling() {
                                                             <strong style={{ color: 'var(--text-main)' }}>{wo.year} {wo.make} {wo.model}</strong>
                                                             <span className="font-mono text-yellow" style={{ fontSize: '12px' }}>({wo.license_plate})</span>
                                                             <span className={isScheduled ? 'car-badge-scheduled' : wo.status === 'diagnosed' ? 'car-badge-diagnosed' : 'car-badge-received'}>
-                                                                {isScheduled ? 'SCHEDULED' : wo.status.toUpperCase()}
+                                                                {isScheduled ? 'SCHEDULED' : (wo.status || 'received').toUpperCase()}
                                                             </span>
                                                         </div>
                                                         <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
@@ -1685,29 +1710,44 @@ export default function Scheduling() {
                                     <div className="slots-grid">
                                         {editSlots.map((slot, idx) => {
                                             const isSelected =
-                                                editTaskForm.start_time === slot.start &&
-                                                editTaskForm.end_time === slot.end;
-                                            const canSelect = slot.available || isSelected;
+                                                editTaskForm.start_time === slot.start_time &&
+                                                editTaskForm.end_time === slot.end_time;
+                                            const canSelect = Boolean(slot.is_available) || isSelected;
+                                            const statusClass = slot.is_available
+                                                ? (isSelected ? 'selected' : 'available')
+                                                : isSelected
+                                                  ? 'selected'
+                                                  : slot.is_past
+                                                    ? 'disabled'
+                                                    : 'booked';
 
                                             return (
                                                 <button
-                                                    key={idx}
+                                                    key={slot.slot_id || idx}
                                                     type="button"
                                                     disabled={!canSelect}
-                                                    className={`bay-slot-chip ${isSelected ? 'selected' : ''} ${!canSelect ? 'disabled' : ''}`}
+                                                    className={`slot-pill ${statusClass}`}
                                                     onClick={() => {
                                                         if (canSelect) {
                                                             setEditTaskForm((prev) => ({
                                                                 ...prev,
-                                                                start_time: slot.start,
-                                                                end_time: slot.end,
+                                                                start_time: slot.start_time,
+                                                                end_time: slot.end_time,
                                                             }));
                                                         }
                                                     }}
                                                 >
-                                                    <span className="slot-chip-time">{slot.label}</span>
-                                                    <span className="slot-chip-status">
-                                                        {isSelected ? '✓ Selected' : slot.available ? 'Available' : 'Booked'}
+                                                    <span style={{ fontWeight: '700' }}>
+                                                        {slot.time_label || `${slot.start_time} - ${slot.end_time}`}
+                                                    </span>
+                                                    <span className="slot-badge">
+                                                        {isSelected
+                                                            ? '✓ Selected'
+                                                            : slot.is_available
+                                                              ? 'Available'
+                                                              : slot.is_past
+                                                                ? 'Past'
+                                                                : (slot.occupant?.license_plate || 'Booked')}
                                                     </span>
                                                 </button>
                                             );
