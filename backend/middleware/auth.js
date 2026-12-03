@@ -11,6 +11,9 @@ dotenv.config({ path: path.join(__dirname, "../.env") });
 
 const envSecret = process.env.JWT_SECRET && process.env.JWT_SECRET.trim();
 if (!envSecret) {
+    if (process.env.REQUIRE_STRICT_JWT_SECRET === "true") {
+        throw new Error("FATAL SECURITY ERROR: JWT_SECRET environment variable must be set when REQUIRE_STRICT_JWT_SECRET=true.");
+    }
     console.warn("⚠️ SECURITY WARNING: JWT_SECRET is not set in environment. Falling back to runtime secret.");
 }
 
@@ -28,6 +31,7 @@ export const generateToken = (user) => {
             role: user.role,
             staff_id: user.staff_id || null,
             owner_id: user.owner_id || null,
+            issuedAtMs: Date.now(),
         },
         JWT_SECRET,
         { expiresIn: JWT_EXPIRES_IN }
@@ -36,57 +40,76 @@ export const generateToken = (user) => {
 
 /**
  * Authenticate JWT Token Middleware with cookie extraction, resilient bearer fallback,
- * and real-time active status verification to mitigate stateless drift (SEC-2.2).
+ * real-time active status verification, and password-change revocation.
  */
 export const authenticateToken = async (req, res, next) => {
     const token = extractToken(req);
 
-    if (token) {
+    if (!token) {
+        return res.status(401).json({
+            error: "Authentication required. Please provide a valid session cookie or Authorization Bearer token.",
+            code: "AUTH_TOKEN_MISSING",
+        });
+    }
+
+    let decoded;
+    try {
+        decoded = jwt.verify(token, JWT_SECRET);
+    } catch (err) {
+        return res.status(401).json({
+            error: "Invalid or expired authorization token. Please log in again.",
+            code: "AUTH_TOKEN_INVALID",
+        });
+    }
+
+    req.user = decoded;
+
+    // Verify user active status & session revocation without misclassifying DB outages as 401
+    if (decoded.user_id) {
         try {
-            const decoded = jwt.verify(token, JWT_SECRET);
-            req.user = decoded;
-
-            // Mitigate stateless token drift - verify user active status in real time
-            if (decoded.user_id) {
-                const activeCacheKey = `garage:user_active:${decoded.user_id}`;
-                let isActive = await getCache(activeCacheKey);
-
-                if (isActive === null) {
-                    const statusRes = await pool.query(
-                        "SELECT is_active FROM users WHERE user_id = $1;",
-                        [decoded.user_id]
-                    );
-                    if (statusRes.rows.length === 0) {
-                        return res.status(401).json({
-                            error: "User account no longer exists. Please log in again.",
-                            code: "AUTH_USER_NOT_FOUND",
-                        });
-                    }
-                    isActive = Boolean(statusRes.rows[0].is_active);
-                    await setCache(activeCacheKey, isActive, 60); // 60s cache with active invalidation
-                }
-
-                if (!isActive) {
-                    return res.status(401).json({
-                        error: "Account has been deactivated or suspended.",
-                        code: "AUTH_ACCOUNT_DEACTIVATED",
-                    });
-                }
+            const pwChangedAtMs = await getCache(`garage:user_pw_changed:${decoded.user_id}`);
+            const tokenIssuedMs = Number(decoded.issuedAtMs || (decoded.iat ? decoded.iat * 1000 : 0));
+            if (pwChangedAtMs && tokenIssuedMs < Number(pwChangedAtMs)) {
+                return res.status(401).json({
+                    error: "Session expired due to password change. Please log in again.",
+                    code: "AUTH_SESSION_REVOKED",
+                });
             }
 
-            return next();
-        } catch (err) {
-            return res.status(401).json({
-                error: "Invalid or expired authorization token. Please log in again.",
-                code: "AUTH_TOKEN_INVALID",
+            const activeCacheKey = `garage:user_active:${decoded.user_id}`;
+            let isActive = await getCache(activeCacheKey);
+
+            if (isActive === null) {
+                const statusRes = await pool.query(
+                    "SELECT is_active FROM users WHERE user_id = $1;",
+                    [decoded.user_id]
+                );
+                if (statusRes.rows.length === 0) {
+                    return res.status(401).json({
+                        error: "User account no longer exists. Please log in again.",
+                        code: "AUTH_USER_NOT_FOUND",
+                    });
+                }
+                isActive = Boolean(statusRes.rows[0].is_active);
+                await setCache(activeCacheKey, isActive, 60); // 60s cache with active invalidation
+            }
+
+            if (!isActive) {
+                return res.status(401).json({
+                    error: "Account has been deactivated or suspended.",
+                    code: "AUTH_ACCOUNT_DEACTIVATED",
+                });
+            }
+        } catch (dbErr) {
+            console.error("Auth status verification database error:", dbErr);
+            return res.status(503).json({
+                error: "Authentication service temporarily unavailable.",
+                code: "AUTH_SERVICE_UNAVAILABLE",
             });
         }
     }
 
-    return res.status(401).json({
-        error: "Authentication required. Please provide a valid session cookie or Authorization Bearer token.",
-        code: "AUTH_TOKEN_MISSING",
-    });
+    return next();
 };
 
 /**

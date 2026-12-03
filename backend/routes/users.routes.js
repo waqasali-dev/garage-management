@@ -461,8 +461,8 @@ router.patch("/:id/reset-password", authenticateToken, requireRole(["admin"]), a
         return res.status(400).json({ error: "Invalid user ID." });
     }
 
-    if (!new_password || new_password.length < 6) {
-        return res.status(400).json({ error: "New password must be at least 6 characters long." });
+    if (typeof new_password !== "string" || new_password.length < 6 || new_password.length > 72) {
+        return res.status(400).json({ error: "New password must be a string between 6 and 72 characters long." });
     }
 
     try {
@@ -475,6 +475,9 @@ router.patch("/:id/reset-password", authenticateToken, requireRole(["admin"]), a
         if (result.rows.length === 0) {
             return res.status(404).json({ error: "User not found." });
         }
+
+        await setCache(`garage:user_pw_changed:${targetUserId}`, Date.now(), 7 * 24 * 60 * 60);
+        await deleteCache(`garage:user_active:${targetUserId}`);
 
         res.json({
             success: true,

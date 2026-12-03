@@ -69,8 +69,13 @@ const isOriginAllowed = (origin) => {
     const clean = normalizeOrigin(origin);
     if (allowedOrigins.has(clean)) return true;
     if (process.env.NODE_ENV !== "production") return true;
-    // Allow local dev servers on any port and project Vercel deployments (production + previews)
+    // Allow local dev servers on any port
     if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(clean)) return true;
+    // If STRICT_CORS=true or explicit FRONTEND_URL/ALLOWED_ORIGINS are set, enforce exact allowlist + project preview prefix
+    if (process.env.STRICT_CORS === "true") return false;
+    if (envOrigins.length > 0 && process.env.ALLOW_VERCEL_WILDCARD !== "true") {
+        return false;
+    }
     if (/^https:\/\/[a-z0-9-]*(garage|precision)[a-z0-9-]*\.vercel\.app$/i.test(clean)) return true;
     return false;
 };
@@ -95,6 +100,29 @@ app.use(
 );
 
 app.use(cookieParser());
+
+// CSRF defense for cookie-authenticated cross-site state mutations (when Authorization Bearer is absent)
+app.use((req, res, next) => {
+    if (!["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) return next();
+    const hasBearer = Boolean(req.headers.authorization && req.headers.authorization.startsWith("Bearer "));
+    const hasAuthCookie = Boolean(req.cookies?.garage_jwt);
+    if (!hasAuthCookie || hasBearer) return next();
+
+    const rawOrigin = req.headers.origin;
+    const rawReferer = req.headers.referer;
+    let checkOrigin = rawOrigin || "";
+    if (!checkOrigin && rawReferer) {
+        try {
+            checkOrigin = new URL(rawReferer).origin;
+        } catch (_) {
+            checkOrigin = "";
+        }
+    }
+    if (checkOrigin && !isOriginAllowed(checkOrigin)) {
+        return res.status(403).json({ error: "CSRF validation failed: disallowed request origin.", code: "CSRF_ORIGIN_BLOCKED" });
+    }
+    return next();
+});
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
