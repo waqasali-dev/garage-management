@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Sidebar from '../components/Sidebar';
 import StyledLoading from '../components/StyledLoading';
@@ -21,6 +21,14 @@ import './StaffDashboard.css';
 import { API_BASE_URL } from '../config/api';
 // Local API URL fallback: 'http://localhost:5000/api'
 
+const resolveOrderAmount = (order) => {
+    const actual = parseFloat(order?.total_cost);
+    const estimated = parseFloat(order?.estimated_cost);
+    if (Number.isFinite(actual) && actual > 0) return actual;
+    if (Number.isFinite(estimated) && estimated > 0) return estimated;
+    return Number.isFinite(actual) ? actual : 0;
+};
+
 export default function StaffDashboard() {
     const navigate = useNavigate();
     const { formatCurrency } = useCurrency();
@@ -31,10 +39,18 @@ export default function StaffDashboard() {
     const [statusFilter, setStatusFilter] = useState('all');
     const [isAdvancingId, setIsAdvancingId] = useState(null);
     const [notification, setNotification] = useState(null);
+    const notificationTimerRef = useRef(null);
+
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
 
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4000);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 4000);
     };
 
     const fetchWorkOrders = async () => {
@@ -46,6 +62,9 @@ export default function StaffDashboard() {
                 if (json.success && Array.isArray(json.data)) {
                     setWorkOrders(json.data);
                 }
+            } else {
+                const errJson = await res.json().catch(() => ({}));
+                showNotification(errJson.error || 'Failed to fetch work orders from server', 'error');
             }
         } catch (err) {
             console.error('Error fetching staff work orders:', err);
@@ -342,8 +361,8 @@ export default function StaffDashboard() {
                                         <div className="card-top-row">
                                             <div className="order-id-group">
                                                 <span className="wo-id-badge">{order.work_order_id}</span>
-                                                <span className={`status-pill pill-${order.status}`}>
-                                                    {order.status.replace('_', ' ').toUpperCase()}
+                                                <span className={`status-pill pill-${order.status || 'received'}`}>
+                                                    {(order.status || 'received').replace('_', ' ').toUpperCase()}
                                                 </span>
                                             </div>
                                             <div className="bay-badge">
@@ -389,7 +408,7 @@ export default function StaffDashboard() {
                                             <div className="meta-cost-group">
                                                 <span className="cost-label">TOTAL COST</span>
                                                 <span className="cost-val font-mono">
-                                                    {formatCurrency(order.total_cost || 0)}
+                                                    {formatCurrency(resolveOrderAmount(order))}
                                                 </span>
                                             </div>
 
@@ -426,7 +445,19 @@ export default function StaffDashboard() {
                                                 </button>
                                             )}
 
-                                            {order.status === 'in_progress' && (
+                                            {(order.status === 'in_progress' || order.status === 'quality_check') && (
+                                                <button
+                                                    type="button"
+                                                    className="quick-action-btn btn-start-work"
+                                                    onClick={(e) => handleQuickAdvance(e, order.work_order_id, 'ready')}
+                                                    disabled={isAdvancingId === order.work_order_id}
+                                                >
+                                                    <CheckCircleIcon fontSize="small" />
+                                                    <span>{isAdvancingId === order.work_order_id ? 'Updating...' : 'Mark Ready'}</span>
+                                                </button>
+                                            )}
+
+                                            {order.status === 'ready' && (
                                                 <button
                                                     type="button"
                                                     className="quick-action-btn btn-complete-job"
@@ -434,14 +465,17 @@ export default function StaffDashboard() {
                                                     disabled={isAdvancingId === order.work_order_id}
                                                 >
                                                     <CheckCircleIcon fontSize="small" />
-                                                    <span>{isAdvancingId === order.work_order_id ? 'Completing...' : 'Mark Complete'}</span>
+                                                    <span>{isAdvancingId === order.work_order_id ? 'Completing...' : 'Confirm Pickup'}</span>
                                                 </button>
                                             )}
 
                                             <button
                                                 type="button"
                                                 className="open-details-btn"
-                                                onClick={() => navigate(`/staff/work-orders/${order.work_order_id}`)}
+                                                onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    navigate(`/staff/work-orders/${order.work_order_id}`);
+                                                }}
                                             >
                                                 <span>EXECUTION HUB</span>
                                                 <ArrowForwardIcon fontSize="small" />

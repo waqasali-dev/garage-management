@@ -42,14 +42,23 @@ const SHOP_EXEC_STEPS = [
     { key: 'completed', label: '6. COMPLETED (PICKED UP)', icon: 'check_circle' },
 ];
 
-const BAY_OPTIONS = [
-    'Bay 1 - Heavy Repair & Engine',
-    'Bay 2 - Diagnostics & Electrical',
-    'Lift 3 - Quick Lube & Inspection',
-    'Lift 4 - Brakes & Suspension',
-    'Bay 5 - Tires & Alignment',
-    'Detail & Delivery Bay',
+const FALLBACK_BAYS = [
+    { bay_id: 'B1', bay_name: 'Bay 1 - Heavy Repair' },
+    { bay_id: 'B2', bay_name: 'Bay 2 - Diagnostics & Elect.' },
+    { bay_id: 'B3', bay_name: 'Bay 3 - Express Lube & Tires' },
 ];
+
+const VALID_STAGE_TRANSITIONS = {
+    received: ['scheduled', 'diagnosed', 'approved', 'in_progress', 'cancelled'],
+    scheduled: ['received', 'diagnosed', 'approved', 'in_progress', 'cancelled'],
+    diagnosed: ['scheduled', 'approved', 'in_progress', 'received', 'cancelled'],
+    approved: ['diagnosed', 'in_progress', 'scheduled', 'received', 'cancelled'],
+    in_progress: ['quality_check', 'ready', 'diagnosed', 'approved', 'cancelled'],
+    quality_check: ['in_progress', 'ready', 'cancelled'],
+    ready: ['completed', 'quality_check', 'in_progress', 'cancelled'],
+    completed: [],
+    cancelled: ['received', 'scheduled'],
+};
 
 // Media Categories conforming to PostgreSQL & SQLite schema media_type_enum
 const MEDIA_TYPE_META = {
@@ -92,6 +101,11 @@ export default function WorkOrderExecution() {
     // Dropdown options
     const [staffList, setStaffList] = useState([]);
     const [inventoryItems, setInventoryItems] = useState([]);
+    const [baysList, setBaysList] = useState(FALLBACK_BAYS);
+
+    const isMountedRef = useRef(true);
+    const fetchAbortRef = useRef(null);
+    const notificationTimerRef = useRef(null);
 
     // Modals
     const [isAddItemModalOpen, setIsAddItemModalOpen] = useState(false);
@@ -139,50 +153,82 @@ export default function WorkOrderExecution() {
         initial_observations: '',
     });
 
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            if (fetchAbortRef.current) fetchAbortRef.current.abort();
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
+
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4000);
+        notificationTimerRef.current = setTimeout(() => {
+            if (isMountedRef.current) setNotification(null);
+        }, 4000);
     };
 
     const fetchOrderDetails = async () => {
+        if (fetchAbortRef.current) {
+            fetchAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        fetchAbortRef.current = controller;
+
         setIsLoading(true);
         try {
-            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${id}`);
+            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${encodeURIComponent(id)}`, {
+                signal: controller.signal,
+            });
+            if (controller.signal.aborted || !isMountedRef.current) return;
             if (!res.ok) {
                 showNotification('Work order not found', 'error');
+                setOrder(null);
                 return;
             }
             const json = await res.json();
-            if (json.success && json.data) {
+            if (json.success && json.data && !controller.signal.aborted && isMountedRef.current) {
                 setOrder(json.data);
                 setAssignmentData({
                     bay_assigned: json.data.bay_assigned || '',
                     assigned_staff_id: json.data.assigned_staff_id || '',
-                    estimated_cost: json.data.estimated_cost || '0.00',
+                    estimated_cost: json.data.estimated_cost ?? '0.00',
                     initial_observations: json.data.initial_observations || '',
                 });
             }
         } catch (err) {
+            if (err.name === 'AbortError' || !isMountedRef.current) return;
             console.error('Error fetching order details:', err);
             showNotification(`Error: ${err.message}`, 'error');
         } finally {
-            setIsLoading(false);
+            if (isMountedRef.current && !controller.signal.aborted) {
+                setIsLoading(false);
+            }
         }
     };
 
     const fetchSelectors = async () => {
         try {
-            const [staffRes, invRes] = await Promise.all([
+            const [staffRes, invRes, baysRes] = await Promise.all([
                 fetch(`${API_BASE_URL}/staff/list`),
                 fetch(`${API_BASE_URL}/inventory/items`),
+                fetch(`${API_BASE_URL}/bays`),
             ]);
-            if (staffRes.ok) {
+            if (staffRes.ok && isMountedRef.current) {
                 const sJson = await staffRes.json();
                 if (sJson.success && Array.isArray(sJson.data)) setStaffList(sJson.data);
             }
-            if (invRes.ok) {
+            if (invRes.ok && isMountedRef.current) {
                 const iJson = await invRes.json();
                 if (iJson.success && Array.isArray(iJson.data)) setInventoryItems(iJson.data);
+            }
+            if (baysRes.ok && isMountedRef.current) {
+                const bJson = await baysRes.json();
+                if (bJson.success && Array.isArray(bJson.data) && bJson.data.length > 0) {
+                    setBaysList(bJson.data.filter((b) => b.is_active !== false));
+                }
             }
         } catch (err) {
             console.warn('Selector lookup notice:', err.message);
@@ -190,6 +236,15 @@ export default function WorkOrderExecution() {
     };
 
     useEffect(() => {
+        setOrder(null);
+        setIsAddItemModalOpen(false);
+        setPartSearchQuery('');
+        setItemFormData({ part_id: '', description: '', quantity_or_hours: '1', unit_price: '' });
+        handleCloseMediaModal();
+        setActiveLightboxMedia(null);
+        setDeleteMediaTarget(null);
+        setDeleteItemTarget(null);
+
         if (id) {
             fetchOrderDetails();
             fetchSelectors();
@@ -204,9 +259,19 @@ export default function WorkOrderExecution() {
             showNotification('Vehicle has been picked up (Completed). Status is permanently locked and cannot be changed.', 'warning');
             return;
         }
+        if (newStatus !== order.status) {
+            const allowed = VALID_STAGE_TRANSITIONS[order.status] || [];
+            if (!allowed.includes(newStatus)) {
+                showNotification(
+                    `Cannot jump directly from '${order.status}' to '${newStatus}'. Allowed next stages: ${allowed.join(', ') || 'none'}.`,
+                    'warning'
+                );
+                return;
+            }
+        }
         setIsUpdatingStatus(true);
         try {
-            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${id}/status`, {
+            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${encodeURIComponent(id)}/status`, {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ status: newStatus }),
@@ -229,9 +294,13 @@ export default function WorkOrderExecution() {
     const handleSaveAssignments = async (e) => {
         e.preventDefault();
         if (isSavingAssignments) return;
+        if (order?.status === 'completed' || order?.status === 'cancelled') {
+            showNotification('Locked work orders cannot be modified.', 'warning');
+            return;
+        }
         setIsSavingAssignments(true);
         try {
-            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${id}/details`, {
+            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${encodeURIComponent(id)}/details`, {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(assignmentData),
@@ -262,20 +331,65 @@ export default function WorkOrderExecution() {
             setItemFormData((prev) => ({
                 ...prev,
                 part_id: String(selected.part_id),
-                description: `${selected.part_name} (${selected.sku})`,
-                unit_price: String(selected.selling_price || '0.00'),
+                description: `${selected.part_name || selected.name || 'Part'} (${selected.sku || ''})`,
+                unit_price: String(selected.selling_price ?? '0.00'),
                 quantity_or_hours: prev.quantity_or_hours || '1',
             }));
         }
+    };
+
+    const openAddItemModal = (nextType) => {
+        if (order?.status === 'completed' || order?.status === 'cancelled') {
+            showNotification('Locked work orders cannot be modified.', 'warning');
+            return;
+        }
+        setItemType(nextType);
+        setPartSearchQuery('');
+        setItemFormData({ part_id: '', description: '', quantity_or_hours: '1', unit_price: '' });
+        fetchSelectors();
+        setIsAddItemModalOpen(true);
+    };
+
+    const closeAddItemModal = () => {
+        setIsAddItemModalOpen(false);
+        setPartSearchQuery('');
+        setItemFormData({ part_id: '', description: '', quantity_or_hours: '1', unit_price: '' });
     };
 
     // Add Line Item (Part or Labor)
     const handleAddLineItem = async (e) => {
         e.preventDefault();
         if (isSubmittingItem) return;
+        if (order?.status === 'completed' || order?.status === 'cancelled') {
+            showNotification('Locked work orders cannot be modified.', 'warning');
+            return;
+        }
+
+        const parsedQty = parseFloat(itemFormData.quantity_or_hours);
+        if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+            showNotification('Quantity / hours must be greater than zero.', 'error');
+            return;
+        }
+
+        if (itemType === 'part' && itemFormData.part_id) {
+            if (!Number.isInteger(parsedQty)) {
+                showNotification('Inventory part quantity must be a whole number.', 'error');
+                return;
+            }
+            const selectedPart = inventoryItems.find((i) => String(i.part_id) === String(itemFormData.part_id));
+            const availableStock = parseInt(selectedPart?.stock_quantity ?? selectedPart?.stock, 10) || 0;
+            if (availableStock < parsedQty) {
+                showNotification(
+                    `Insufficient stock for ${selectedPart?.part_name || 'selected part'}. Available: ${availableStock}, requested: ${parsedQty}.`,
+                    'error'
+                );
+                return;
+            }
+        }
+
         setIsSubmittingItem(true);
         try {
-            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${id}/items`, {
+            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${encodeURIComponent(id)}/items`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -289,8 +403,7 @@ export default function WorkOrderExecution() {
 
             if (res.ok) {
                 showNotification(`Added ${itemType.toUpperCase()} item to work order!`, 'success');
-                setIsAddItemModalOpen(false);
-                setItemFormData({ part_id: '', description: '', quantity_or_hours: '1', unit_price: '' });
+                closeAddItemModal();
                 fetchOrderDetails();
                 fetchSelectors();
             } else {
@@ -307,13 +420,17 @@ export default function WorkOrderExecution() {
     // Delete Line Item (Triggered from Modal Confirmation)
     const handleConfirmDeleteLineItem = async () => {
         if (!deleteItemTarget || isDeletingItem) return;
+        if (order?.status === 'completed' || order?.status === 'cancelled') {
+            showNotification('Locked work orders cannot be modified.', 'warning');
+            return;
+        }
         setIsDeletingItem(true);
         try {
-            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${id}/items/${deleteItemTarget.item_id}`, {
+            const res = await fetch(`${API_BASE_URL}/staff/work-orders/${encodeURIComponent(id)}/items/${deleteItemTarget.item_id}`, {
                 method: 'DELETE',
             });
             if (res.ok) {
-                showNotification(`Line item removed and inventory stock restored!`, 'info');
+                showNotification('Line item removed and inventory stock restored!', 'info');
                 setDeleteItemTarget(null);
                 fetchOrderDetails();
                 fetchSelectors();
@@ -415,6 +532,10 @@ export default function WorkOrderExecution() {
     const handleAddMedia = async (e) => {
         e.preventDefault();
         if (isSubmittingMedia) return;
+        if (order?.status === 'completed' || order?.status === 'cancelled') {
+            showNotification('Locked work orders cannot be modified.', 'warning');
+            return;
+        }
 
         let targetUrl = '';
         if (mediaUploadMode === 'file') {
@@ -459,6 +580,10 @@ export default function WorkOrderExecution() {
     // Delete Media Photo (Triggered from Modal Confirmation)
     const handleConfirmDeleteMedia = async () => {
         if (!deleteMediaTarget || isDeletingMedia) return;
+        if (order?.status === 'completed' || order?.status === 'cancelled') {
+            showNotification('Locked work orders cannot be modified.', 'warning');
+            return;
+        }
         setIsDeletingMedia(true);
         try {
             const res = await fetch(`${API_BASE_URL}/staff/work-orders/${id}/media/${deleteMediaTarget.media_id}`, {
@@ -538,8 +663,8 @@ export default function WorkOrderExecution() {
                     </div>
 
                     <div className="header-right">
-                        <span className={`status-pill pill-${order.status}`}>
-                            {order.status.replace('_', ' ').toUpperCase()}
+                        <span className={`status-pill pill-${order.status || 'received'}`}>
+                            {(order.status || 'received').replace('_', ' ').toUpperCase()}
                         </span>
                     </div>
                 </header>
@@ -557,11 +682,15 @@ export default function WorkOrderExecution() {
                         {/* Interactive Status Pipeline Stepper */}
                         <div className="pipeline-stepper-card">
                             <div className="stepper-title-row">
-                                <span className="stepper-tag" style={{ color: order.status === 'completed' ? '#34d399' : undefined, fontWeight: order.status === 'completed' ? 700 : undefined }}>
-                                    {order.status === 'completed' ? '🔒 CAR PICKED UP — STATUS PERMANENTLY LOCKED' : 'WORK ORDER REPAIR LIFECYCLE'}
+                                <span className="stepper-tag" style={{ color: order.status === 'completed' ? '#34d399' : order.status === 'cancelled' ? '#f87171' : undefined, fontWeight: (order.status === 'completed' || order.status === 'cancelled') ? 700 : undefined }}>
+                                    {order.status === 'completed'
+                                        ? '🔒 CAR PICKED UP — STATUS PERMANENTLY LOCKED'
+                                        : order.status === 'cancelled'
+                                          ? '🚫 WORK ORDER CANCELLED — EDITS LOCKED'
+                                          : 'WORK ORDER REPAIR LIFECYCLE'}
                                 </span>
                                 <span className="current-status-text">
-                                    CURRENT STAGE: <strong style={{ color: order.status === 'completed' ? '#34d399' : undefined }}>{order.status.toUpperCase()}</strong>
+                                    CURRENT STAGE: <strong style={{ color: order.status === 'completed' ? '#34d399' : order.status === 'cancelled' ? '#f87171' : undefined }}>{(order.status || 'received').toUpperCase()}</strong>
                                 </span>
                             </div>
 
@@ -570,22 +699,35 @@ export default function WorkOrderExecution() {
                                     const activeSteps = order.booked_by === 'customer' ? CUSTOMER_EXEC_STEPS : SHOP_EXEC_STEPS;
                                     const stepOrder = activeSteps.map((s) => s.key);
                                     const currentIdx = stepOrder.indexOf(order.status);
+                                    const isOrderLocked = order.status === 'completed' || order.status === 'cancelled';
+                                    const allowedNext = VALID_STAGE_TRANSITIONS[order.status] || [];
 
                                     return activeSteps.map((step, idx) => {
                                         const stepIdx = stepOrder.indexOf(step.key);
                                         const isCurrent = order.status === step.key;
                                         const isPast = currentIdx !== -1 && stepIdx < currentIdx;
-                                        const isLocked = order.status === 'completed';
+                                        const isAllowedTarget = !isOrderLocked && (isCurrent || allowedNext.includes(step.key));
+                                        const isDisabled = isOrderLocked || !isAllowedTarget;
 
                                         return (
                                             <button
                                                 key={step.key}
                                                 type="button"
-                                                className={`step-node ${isCurrent ? 'node-active' : ''} ${isPast ? 'node-past' : ''} ${isLocked ? 'node-locked' : ''}`}
-                                                onClick={isLocked ? undefined : () => handleStatusChange(step.key)}
-                                                disabled={isLocked}
-                                                style={{ cursor: isLocked ? 'not-allowed' : 'pointer' }}
-                                                title={isLocked ? "Car picked up — status is permanently locked" : `Move to ${step.label}`}
+                                                className={`step-node ${isCurrent ? 'node-active' : ''} ${isPast ? 'node-past' : ''} ${isDisabled ? 'node-locked' : ''}`}
+                                                onClick={isDisabled ? undefined : () => handleStatusChange(step.key)}
+                                                disabled={isDisabled}
+                                                style={{ cursor: isDisabled ? 'not-allowed' : 'pointer' }}
+                                                title={
+                                                    order.status === 'completed'
+                                                        ? 'Car picked up — status is permanently locked'
+                                                        : order.status === 'cancelled'
+                                                          ? 'Cancelled work order — reopen in Scheduling'
+                                                          : isCurrent
+                                                            ? 'Current stage'
+                                                            : isAllowedTarget
+                                                              ? `Move to ${step.label}`
+                                                              : `Advance chronologically via: ${allowedNext.join(', ') || 'none'}`
+                                                }
                                             >
                                                 <span className="step-circle">{idx + 1}</span>
                                                 <span className="step-label">{step.label}</span>
@@ -679,10 +821,19 @@ export default function WorkOrderExecution() {
                                                 value={assignmentData.bay_assigned}
                                                 onChange={(e) => setAssignmentData({ ...assignmentData, bay_assigned: e.target.value })}
                                                 className="exec-input"
+                                                disabled={order.status === 'completed' || order.status === 'cancelled'}
                                             >
                                                 <option value="">-- Unassigned Bay --</option>
-                                                {BAY_OPTIONS.map((b) => (
-                                                    <option key={b} value={b}>{b}</option>
+                                                {assignmentData.bay_assigned &&
+                                                    !baysList.some((b) => b.bay_id === assignmentData.bay_assigned) && (
+                                                        <option value={assignmentData.bay_assigned}>
+                                                            {assignmentData.bay_assigned}
+                                                        </option>
+                                                    )}
+                                                {baysList.map((b) => (
+                                                    <option key={b.bay_id} value={b.bay_id}>
+                                                        {b.bay_id} — {b.bay_name}
+                                                    </option>
                                                 ))}
                                             </select>
                                         </div>
@@ -693,6 +844,7 @@ export default function WorkOrderExecution() {
                                                 value={assignmentData.assigned_staff_id}
                                                 onChange={(e) => setAssignmentData({ ...assignmentData, assigned_staff_id: e.target.value })}
                                                 className="exec-input"
+                                                disabled={order.status === 'completed' || order.status === 'cancelled'}
                                             >
                                                 <option value="">-- Unassigned Staff --</option>
                                                 {staffList.map((s) => (
@@ -710,17 +862,20 @@ export default function WorkOrderExecution() {
                                                 value={assignmentData.initial_observations}
                                                 onChange={(e) => setAssignmentData({ ...assignmentData, initial_observations: e.target.value })}
                                                 className="exec-input exec-textarea"
+                                                disabled={order.status === 'completed' || order.status === 'cancelled'}
                                             />
                                         </div>
 
-                                        <button
-                                            type="submit"
-                                            className="primary-btn save-details-btn"
-                                            disabled={isSavingAssignments}
-                                        >
-                                            <SaveIcon fontSize="small" />
-                                            <span>{isSavingAssignments ? 'Saving...' : 'Save Workshop Details'}</span>
-                                        </button>
+                                        {order.status !== 'completed' && order.status !== 'cancelled' && (
+                                            <button
+                                                type="submit"
+                                                className="primary-btn save-details-btn"
+                                                disabled={isSavingAssignments}
+                                            >
+                                                <SaveIcon fontSize="small" />
+                                                <span>{isSavingAssignments ? 'Saving...' : 'Save Workshop Details'}</span>
+                                            </button>
+                                        )}
                                     </div>
                                 </form>
                             </div>
@@ -734,32 +889,25 @@ export default function WorkOrderExecution() {
                                             <HandymanIcon className="card-icon" />
                                             <h3>Parts & Labor Bill of Materials</h3>
                                         </div>
-                                        <div className="header-btn-row">
-                                            <button
-                                                type="button"
-                                                className="secondary-btn-small"
-                                                onClick={() => {
-                                                    setItemType('part');
-                                                    fetchSelectors();
-                                                    setIsAddItemModalOpen(true);
-                                                }}
-                                            >
-                                                {/* <AddCircleOutlineIcon fontSize="small" /> */}
-                                                <span>+ Add Part</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                className="secondary-btn-small"
-                                                onClick={() => {
-                                                    setItemType('labor');
-                                                    fetchSelectors();
-                                                    setIsAddItemModalOpen(true);
-                                                }}
-                                            >
-                                                <BuildIcon fontSize="small" />
-                                                <span>+ Add Labor</span>
-                                            </button>
-                                        </div>
+                                        {order.status !== 'completed' && order.status !== 'cancelled' && (
+                                            <div className="header-btn-row">
+                                                <button
+                                                    type="button"
+                                                    className="secondary-btn-small"
+                                                    onClick={() => openAddItemModal('part')}
+                                                >
+                                                    <span>+ Add Part</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="secondary-btn-small"
+                                                    onClick={() => openAddItemModal('labor')}
+                                                >
+                                                    <BuildIcon fontSize="small" />
+                                                    <span>+ Add Labor</span>
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
 
                                     {/* Items Table */}
@@ -780,28 +928,30 @@ export default function WorkOrderExecution() {
                                                     order.items.map((item) => (
                                                         <tr key={item.item_id}>
                                                             <td>
-                                                                <span className={`item-type-badge type-${item.item_type}`}>
-                                                                    {item.item_type.toUpperCase()}
+                                                                <span className={`item-type-badge type-${item.item_type || 'part'}`}>
+                                                                    {(item.item_type || 'part').toUpperCase()}
                                                                 </span>
                                                             </td>
                                                             <td>
                                                                 <strong>{item.description}</strong>
                                                                 {item.sku && <div className="item-sku-sub font-mono">SKU: {item.sku}</div>}
                                                             </td>
-                                                            <td className="font-mono">{parseFloat(item.quantity_or_hours).toFixed(2)}</td>
+                                                            <td className="font-mono">{(parseFloat(item.quantity_or_hours) || 0).toFixed(2)}</td>
                                                             <td className="font-mono">{formatCurrency(item.unit_price)}</td>
                                                             <td className="font-mono text-yellow font-bold">
-                                                                {formatCurrency(item.total_price || 0)}
+                                                                {formatCurrency(item.total_price || ((Number(item.quantity_or_hours) || 0) * (Number(item.unit_price) || 0)) || 0)}
                                                             </td>
                                                             <td style={{ textAlign: 'right' }}>
-                                                                <button
-                                                                    type="button"
-                                                                    className="delete-item-btn"
-                                                                    onClick={() => setDeleteItemTarget(item)}
-                                                                    title="Remove Line Item from Work Order"
-                                                                >
-                                                                    <DeleteIcon fontSize="small" />
-                                                                </button>
+                                                                {order.status !== 'completed' && order.status !== 'cancelled' && (
+                                                                    <button
+                                                                        type="button"
+                                                                        className="delete-item-btn"
+                                                                        onClick={() => setDeleteItemTarget(item)}
+                                                                        title="Remove Line Item from Work Order"
+                                                                    >
+                                                                        <DeleteIcon fontSize="small" />
+                                                                    </button>
+                                                                )}
                                                             </td>
                                                         </tr>
                                                     ))
@@ -839,15 +989,17 @@ export default function WorkOrderExecution() {
                                                 </span>
                                             )}
                                         </div>
-                                        <button
-                                            type="button"
-                                            className="secondary-btn-small"
-                                            onClick={() => setIsMediaModalOpen(true)}
-                                            title="Upload car photo or attach URL"
-                                        >
-                                            <CloudUploadIcon fontSize="small" />
-                                            <span>+ Upload Photo</span>
-                                        </button>
+                                        {order.status !== 'completed' && order.status !== 'cancelled' && (
+                                            <button
+                                                type="button"
+                                                className="secondary-btn-small"
+                                                onClick={() => setIsMediaModalOpen(true)}
+                                                title="Upload car photo or attach URL"
+                                            >
+                                                <CloudUploadIcon fontSize="small" />
+                                                <span>+ Upload Photo</span>
+                                            </button>
+                                        )}
                                     </div>
 
                                     <div className="media-grid-wrap">
@@ -888,17 +1040,19 @@ export default function WorkOrderExecution() {
                                                                 >
                                                                     <ZoomInIcon fontSize="small" />
                                                                 </button>
-                                                                <button
-                                                                    type="button"
-                                                                    className="media-action-icon-btn delete-btn"
-                                                                    onClick={(e) => {
-                                                                        e.stopPropagation();
-                                                                        setDeleteMediaTarget(m);
-                                                                    }}
-                                                                    title="Delete Photo"
-                                                                >
-                                                                    <DeleteIcon fontSize="small" />
-                                                                </button>
+                                                                {order.status !== 'completed' && order.status !== 'cancelled' && (
+                                                                    <button
+                                                                        type="button"
+                                                                        className="media-action-icon-btn delete-btn"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation();
+                                                                            setDeleteMediaTarget(m);
+                                                                        }}
+                                                                        title="Delete Photo"
+                                                                    >
+                                                                        <DeleteIcon fontSize="small" />
+                                                                    </button>
+                                                                )}
                                                             </div>
                                                         </div>
 
@@ -918,15 +1072,17 @@ export default function WorkOrderExecution() {
                                             <div className="empty-media-box">
                                                 <AddPhotoAlternateIcon style={{ fontSize: '40px', color: 'var(--text-muted)' }} />
                                                 <p>No photos attached for this work order yet.</p>
-                                                <button
-                                                    type="button"
-                                                    className="secondary-btn-small"
-                                                    style={{ marginTop: '6px' }}
-                                                    onClick={() => setIsMediaModalOpen(true)}
-                                                >
-                                                    <CloudUploadIcon fontSize="small" />
-                                                    <span>Upload First Inspection Photo</span>
-                                                </button>
+                                                {order.status !== 'completed' && order.status !== 'cancelled' && (
+                                                    <button
+                                                        type="button"
+                                                        className="secondary-btn-small"
+                                                        style={{ marginTop: '6px' }}
+                                                        onClick={() => setIsMediaModalOpen(true)}
+                                                    >
+                                                        <CloudUploadIcon fontSize="small" />
+                                                        <span>Upload First Inspection Photo</span>
+                                                    </button>
+                                                )}
                                             </div>
                                         )}
                                     </div>
@@ -1017,7 +1173,7 @@ export default function WorkOrderExecution() {
                     <div className="modal-content">
                         <div className="modal-header">
                             <h3>{itemType === 'part' ? 'Add Inventory Part to Work Order' : 'Add Labor Hours to Work Order'}</h3>
-                            <button className="modal-close" onClick={() => setIsAddItemModalOpen(false)}>
+                            <button className="modal-close" onClick={closeAddItemModal}>
                                 <CloseIcon />
                             </button>
                         </div>
@@ -1109,7 +1265,7 @@ export default function WorkOrderExecution() {
                                 <button
                                     type="button"
                                     className="btn-cancel"
-                                    onClick={() => setIsAddItemModalOpen(false)}
+                                    onClick={closeAddItemModal}
                                     disabled={isSubmittingItem}
                                 >
                                     Cancel
@@ -1570,11 +1726,11 @@ export default function WorkOrderExecution() {
                             }}
                         >
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                                <span className={`item-type-badge type-${deleteItemTarget.item_type}`}>
-                                    {deleteItemTarget.item_type.toUpperCase()}
+                                <span className={`item-type-badge type-${deleteItemTarget.item_type || 'part'}`}>
+                                    {(deleteItemTarget.item_type || 'part').toUpperCase()}
                                 </span>
                                 <span style={{ fontFamily: 'monospace', color: 'var(--accent-yellow)', fontWeight: 700, fontSize: '15px' }}>
-                                    {formatCurrency(deleteItemTarget.total_price || 0)}
+                                    {formatCurrency(deleteItemTarget.total_price || ((Number(deleteItemTarget.quantity_or_hours) || 0) * (Number(deleteItemTarget.unit_price) || 0)) || 0)}
                                 </span>
                             </div>
                             <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-main, #f0f4f1)', marginBottom: '4px' }}>
@@ -1586,7 +1742,7 @@ export default function WorkOrderExecution() {
                                 </div>
                             )}
                             <div style={{ fontSize: '12px', color: 'var(--text-muted)', display: 'flex', gap: '16px', marginTop: '6px' }}>
-                                <span>Quantity / Hours: <strong style={{ color: '#fff' }}>{parseFloat(deleteItemTarget.quantity_or_hours).toFixed(2)}</strong></span>
+                                <span>Quantity / Hours: <strong style={{ color: '#fff' }}>{(parseFloat(deleteItemTarget.quantity_or_hours) || 0).toFixed(2)}</strong></span>
                                 <span>Rate: <strong style={{ color: '#fff' }}>{formatCurrency(deleteItemTarget.unit_price)}</strong></span>
                             </div>
                         </div>
