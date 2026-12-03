@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import StyledLoading from './StyledLoading';
@@ -26,18 +26,38 @@ export default function OwnerDetail() {
     const [owner, setOwner] = useState(null);
     const [isLoading, setIsLoading] = useState(true);
     const [notification, setNotification] = useState(null);
+    const notificationTimerRef = useRef(null);
+    const fetchAbortRef = useRef(null);
 
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4000);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 4000);
     };
 
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+            if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        };
+    }, []);
+
     const fetchOwnerDetails = async () => {
+        if (!id) {
+            setIsLoading(false);
+            return;
+        }
+        if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        const controller = new AbortController();
+        fetchAbortRef.current = controller;
         setIsLoading(true);
         try {
             const cleanId = id ? id.replace('#', '') : '';
-            const res = await fetch(`${API_BASE_URL}/owners/${cleanId}`);
+            const res = await fetch(`${API_BASE_URL}/owners/${encodeURIComponent(cleanId)}`, {
+                signal: controller.signal,
+            });
             if (!res.ok) {
+                setOwner(null);
                 showNotification('Car owner not found', 'error');
                 return;
             }
@@ -46,16 +66,22 @@ export default function OwnerDetail() {
                 setOwner(json.data);
             }
         } catch (err) {
+            if (err.name === 'AbortError') return;
             console.error('Error fetching owner details:', err);
             showNotification(`Server error: ${err.message}`, 'error');
         } finally {
-            setIsLoading(false);
+            if (fetchAbortRef.current === controller) {
+                setIsLoading(false);
+            }
         }
     };
 
     useEffect(() => {
         if (id) {
             fetchOwnerDetails();
+        } else {
+            setIsLoading(false);
+            navigate('/owners', { replace: true });
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [id]);
@@ -163,7 +189,7 @@ export default function OwnerDetail() {
                                         <p className="client-meta">
                                             <span className="badge-tier">{owner.tier}</span>
                                             <span>• Member Since {owner.joinedDate}</span>
-                                            {owner.has_user_account ? (
+                                            {(owner.has_user_account ?? Boolean(owner.user_id)) ? (
                                                 <span className="account-tag tag-active">Portal Account Active</span>
                                             ) : (
                                                 <span className="account-tag tag-none">No Portal Login</span>
@@ -339,8 +365,8 @@ export default function OwnerDetail() {
                                                         </div>
 
                                                         <div className="wo-item-right">
-                                                            <span className={`status-pill pill-${wo.status}`}>
-                                                                {wo.status.replace('_', ' ').toUpperCase()}
+                                                            <span className={`status-pill pill-${wo.status || 'received'}`}>
+                                                                {(wo.status || 'received').replace(/_/g, ' ').toUpperCase()}
                                                             </span>
                                                             <span className="wo-item-cost font-mono text-yellow">
                                                                 {formatCurrency(wo.total_cost || 0)}

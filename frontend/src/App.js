@@ -161,7 +161,7 @@ function App() {
                         path="/owners/details"
                         element={
                             <ProtectedRoute allowedRoles={['admin']}>
-                                <OwnerDetail />
+                                <Navigate to="/owners" replace />
                             </ProtectedRoute>
                         }
                     />

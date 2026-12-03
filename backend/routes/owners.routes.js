@@ -270,6 +270,7 @@ router.get("/:id", async (req, res) => {
 
         const fullOwnerData = {
             ...owner,
+            has_user_account: owner.user_id !== null,
             initials,
             tier: owner.is_vip ? "VIP Client" : "Standard Client",
             joinedDate: owner.created_at ? new Date(owner.created_at).toLocaleDateString("en-US", { month: "short", year: "numeric" }) : "--",
