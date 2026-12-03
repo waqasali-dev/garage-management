@@ -1,22 +1,25 @@
 import express from "express";
 import bcrypt from "bcrypt";
 import pool from "../db.js";
-import { deleteCachePattern } from "../redis.js";
+import { deleteCache, deleteCachePattern, setCache } from "../redis.js";
 import { generateToken, authenticateToken } from "../middleware/auth.js";
 import { authLimiter } from "../middleware/rateLimiter.js";
 import { setAuthCookie, clearAuthCookie } from "../middleware/cookies.js";
 
 const router = express.Router();
 
-// Standard constant-time dummy hash to mitigate timing attacks against user enumeration
-const DUMMY_HASH = "$2b$10$fV2hX5fC8t7uM0s2J5hJg.Qy1t8z0v6N5w3p8q2R4y6U8i0o1p3s4";
+// Standard valid 60-char bcrypt dummy hash to mitigate timing attacks against user enumeration
+const DUMMY_HASH = "$2b$10$7KROr2LHLE61caOlvY95Rezv3bg9Yaik/g/oDLCeb/uF25fvNvR6W";
 
 // POST /api/auth/login (Rate-limited against brute force)
 router.post("/login", authLimiter, async (req, res) => {
     try {
         const { email, password } = req.body;
-        if (!email || !password) {
-            return res.status(400).json({ error: "Email and password are required." });
+        if (typeof email !== "string" || typeof password !== "string" || !email.trim() || !password) {
+            return res.status(400).json({ error: "Valid email and password strings are required." });
+        }
+        if (password.length > 72) {
+            return res.status(401).json({ error: "Invalid credentials." });
         }
 
         const result = await pool.query(
@@ -91,16 +94,19 @@ router.post("/change-password", authLimiter, authenticateToken, async (req, res)
     const { current_password, new_password } = req.body;
     const userId = req.user?.user_id;
 
-    if (!current_password || !new_password) {
-        return res.status(400).json({ error: "Current password and new password are required." });
+    if (typeof current_password !== "string" || typeof new_password !== "string" || !current_password || !new_password) {
+        return res.status(400).json({ error: "Current password and new password strings are required." });
     }
 
-    if (new_password.length < 6) {
-        return res.status(400).json({ error: "New password must be at least 6 characters long." });
+    if (new_password.length < 6 || new_password.length > 72) {
+        return res.status(400).json({ error: "New password must be between 6 and 72 characters long." });
     }
 
     try {
-        const userRes = await pool.query("SELECT password FROM users WHERE user_id = $1;", [userId]);
+        const userRes = await pool.query(
+            "SELECT user_id, email, role, staff_id, owner_id, password FROM users WHERE user_id = $1;",
+            [userId]
+        );
         if (userRes.rows.length === 0) {
             return res.status(404).json({ error: "User not found." });
         }
@@ -115,7 +121,14 @@ router.post("/change-password", authLimiter, authenticateToken, async (req, res)
             newHash,
             userId,
         ]);
-        res.json({ success: true, message: "Password updated successfully." });
+
+        // Revoke all previously issued tokens, then mint a fresh token for the caller's active session
+        await setCache(`garage:user_pw_changed:${userId}`, Date.now(), 7 * 24 * 60 * 60);
+        await deleteCache(`garage:user_active:${userId}`);
+        const freshToken = generateToken(userRes.rows[0]);
+        setAuthCookie(res, freshToken);
+
+        res.json({ success: true, message: "Password updated successfully.", token: freshToken });
     } catch (err) {
         console.error("Error changing password:", err);
         res.status(500).json({ error: "Failed to update password", details: err.message });

@@ -27,7 +27,7 @@ export async function migrateSettingsAndTax() {
             WHERE tax_percentage IS NULL;
         `);
 
-        // 2. Create workshop_settings table if it does not exist
+        // 2. Create workshop_settings table if it does not exist (with working_hours)
         await client.query(`
             CREATE TABLE IF NOT EXISTS workshop_settings (
                 id INT PRIMARY KEY DEFAULT 1,
@@ -36,9 +36,29 @@ export async function migrateSettingsAndTax() {
                 currency_symbol VARCHAR(10) NOT NULL DEFAULT '$',
                 currency_decimals INT NOT NULL DEFAULT 2,
                 workshop_name VARCHAR(100) DEFAULT 'Precision Garage',
+                working_hours JSONB DEFAULT '{
+                    "operating_days": [1, 2, 3, 4, 5, 6],
+                    "slot_duration_minutes": 60,
+                    "shifts": [
+                        { "id": "shift-1", "start": "08:00", "end": "13:00", "label": "Morning Shift" },
+                        { "id": "shift-2", "start": "16:00", "end": "20:00", "label": "Evening Shift" }
+                    ]
+                }'::JSONB,
                 updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
                 CONSTRAINT chk_single_settings CHECK (id = 1)
             );
+        `);
+
+        await client.query(`
+            ALTER TABLE workshop_settings
+            ADD COLUMN IF NOT EXISTS working_hours JSONB DEFAULT '{
+                "operating_days": [1, 2, 3, 4, 5, 6],
+                "slot_duration_minutes": 60,
+                "shifts": [
+                    { "id": "shift-1", "start": "08:00", "end": "13:00", "label": "Morning Shift" },
+                    { "id": "shift-2", "start": "16:00", "end": "20:00", "label": "Evening Shift" }
+                ]
+            }'::JSONB;
         `);
 
         // 3. Ensure single default settings row exists

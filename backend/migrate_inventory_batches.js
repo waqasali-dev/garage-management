@@ -6,7 +6,12 @@ export async function runInventoryBatchesMigration() {
     try {
         await client.query("BEGIN");
 
-        // 1. Add valuation_method to workshop_settings
+        // 1. Add valuation_method to workshop_settings and updated_at to inventory_data
+        await client.query(`
+            ALTER TABLE inventory_data
+            ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+        `);
+
         await client.query(`
             ALTER TABLE workshop_settings 
             ADD COLUMN IF NOT EXISTS valuation_method VARCHAR(20) NOT NULL DEFAULT 'fifo';
@@ -104,7 +109,7 @@ export async function runInventoryBatchesMigration() {
             const stock = parseInt(part.stock_quantity, 10) || 0;
             const cost = parseFloat(part.unit_cost) || 0.0;
             const price = parseFloat(part.selling_price) || 0.0;
-            const batchNum = `INIT-${part.sku || part.part_id}`;
+            const batchNum = `INIT-${part.sku || part.part_id}`.slice(0, 50);
 
             const batchRes = await client.query(`
                 INSERT INTO inventory_batches (

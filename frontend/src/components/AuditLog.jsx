@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import Sidebar from './Sidebar';
 import StyledLoading from './StyledLoading';
 import SearchIcon from '@mui/icons-material/Search';
@@ -33,9 +33,30 @@ export default function AuditLog() {
     const [stats, setStats] = useState({ events24h: 0, criticalAlerts: 0, topActors: [] });
     const [isLoading, setIsLoading] = useState(true);
     const [isLoadingMore, setIsLoadingMore] = useState(false);
+    const fetchAbortRef = useRef(null);
+    const filterDropdownRef = useRef(null);
+
+    useEffect(() => {
+        const handleClickOutside = (e) => {
+            if (filterDropdownRef.current && !filterDropdownRef.current.contains(e.target)) {
+                setIsFilterDropdownOpen(false);
+            }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => {
+            document.removeEventListener('mousedown', handleClickOutside);
+            if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        };
+    }, []);
 
     const fetchLogs = useCallback(
         async (currentOffset = 0, append = false) => {
+            if (fetchAbortRef.current) {
+                fetchAbortRef.current.abort();
+            }
+            const controller = new AbortController();
+            fetchAbortRef.current = controller;
+
             if (append) setIsLoadingMore(true);
             else setIsLoading(true);
 
@@ -48,7 +69,9 @@ export default function AuditLog() {
                     search: searchTerm.trim(),
                 });
 
-                const res = await fetch(`${API_BASE_URL}/audit-logs?${params.toString()}`);
+                const res = await fetch(`${API_BASE_URL}/audit-logs?${params.toString()}`, {
+                    signal: controller.signal,
+                });
                 if (res.ok) {
                     const json = await res.json();
                     if (json.success) {
@@ -64,10 +87,13 @@ export default function AuditLog() {
                     }
                 }
             } catch (err) {
+                if (err.name === 'AbortError') return;
                 console.error('Error fetching audit logs:', err);
             } finally {
-                setIsLoading(false);
-                setIsLoadingMore(false);
+                if (fetchAbortRef.current === controller) {
+                    setIsLoading(false);
+                    setIsLoadingMore(false);
+                }
             }
         },
         [timeRange, eventTypeFilter, searchTerm]
@@ -157,6 +183,27 @@ export default function AuditLog() {
                 {/* Scrollable Main Area */}
                 <main className="audit-main">
                     <div className="content-container">
+                        {/* Mobile Search Bar */}
+                        <div className="mobile-search-bar">
+                            <SearchIcon className="search-icon" fontSize="small" />
+                            <input
+                                type="text"
+                                placeholder="Search event stream, action, or work order ID..."
+                                value={searchTerm}
+                                onChange={(e) => setSearchTerm(e.target.value)}
+                            />
+                            {searchTerm && (
+                                <button
+                                    type="button"
+                                    className="search-clear-btn"
+                                    onClick={() => setSearchTerm('')}
+                                    aria-label="Clear search"
+                                >
+                                    <CloseIcon fontSize="inherit" />
+                                </button>
+                            )}
+                        </div>
+
                         {/* Header Title & Filter Actions */}
                         <div className="page-header">
                             <div>
@@ -180,7 +227,7 @@ export default function AuditLog() {
                                     ))}
                                 </div>
 
-                                <div className="filter-dropdown-wrap">
+                                <div className="filter-dropdown-wrap" ref={filterDropdownRef}>
                                     <button
                                         type="button"
                                         className={`action-btn ${eventTypeFilter !== 'all' ? 'active-filter' : ''}`}
@@ -257,7 +304,7 @@ export default function AuditLog() {
                             <div className="kpi-card">
                                 <span className="kpi-title font-mono">EVENTS (24H)</span>
                                 <span className="kpi-value font-mono">
-                                    {stats.events24h.toLocaleString()}
+                                    {(stats?.events24h || 0).toLocaleString()}
                                 </span>
                                 <div className="kpi-trend text-success">
                                     <TrendingUpIcon fontSize="small" />
@@ -268,20 +315,20 @@ export default function AuditLog() {
                             <div className="kpi-card error-glow">
                                 <span className="kpi-title font-mono">CRITICAL ALERTS</span>
                                 <span className="kpi-value text-error font-mono">
-                                    {stats.criticalAlerts}
+                                    {stats?.criticalAlerts || 0}
                                 </span>
                                 <span className="kpi-subtext">
-                                    {stats.criticalAlerts > 0 ? 'Requires immediate review' : 'No critical alerts'}
+                                    {(stats?.criticalAlerts || 0) > 0 ? 'Requires immediate review' : 'No critical alerts'}
                                 </span>
                             </div>
 
                             <div className="kpi-card">
                                 <span className="kpi-title font-mono">ACTIVE OPERATORS</span>
                                 <div className="actors-stack">
-                                    {stats.topActors.length === 0 ? (
+                                    {(stats?.topActors || []).length === 0 ? (
                                         <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Automated System</span>
                                     ) : (
-                                        stats.topActors.map((actor, idx) => (
+                                        (stats?.topActors || []).map((actor, idx) => (
                                             <div
                                                 key={idx}
                                                 className="actor-circle"
@@ -328,13 +375,15 @@ export default function AuditLog() {
                                     logs.map((event) => (
                                         <div key={event.id} className="timeline-item">
                                             {/* Icon Column */}
-                                            <div className={`timeline-icon-box type-${event.type}`}>
+                                            <div className={`timeline-icon-box type-${event.type || 'creation'}`}>
                                                 {event.type === 'critical' && <GppBadIcon fontSize="small" />}
                                                 {event.type === 'status_change' && (
-                                                    <span className="icon-text">{event.initials}</span>
+                                                    <span className="icon-text">{event.initials || 'ST'}</span>
                                                 )}
                                                 {event.type === 'inventory' && <Inventory2Icon fontSize="small" />}
-                                                {event.type === 'creation' && <AddCircleIcon fontSize="small" />}
+                                                {(event.type === 'creation' || !['critical', 'status_change', 'inventory'].includes(event.type)) && (
+                                                    <AddCircleIcon fontSize="small" />
+                                                )}
                                             </div>
 
                                             {/* Event Content Column */}

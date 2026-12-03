@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import StyledLoading from './StyledLoading';
@@ -17,18 +17,8 @@ import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
 import './css/Staff.css';
 import { useCurrency } from '../context/CurrencyContext';
 import { API_BASE_URL } from '../config/api';
+import { STAFF_ROLE_OPTIONS } from '../constants/staffRoles';
 // Local API URL fallback: 'http://localhost:5000/api'
-
-const STAFF_ROLE_OPTIONS = [
-    'Lead Technician',
-    'Master Mechanic',
-    'Diagnostics Specialist',
-    'Electrical & Hybrid Tech',
-    'Service Advisor',
-    'Brake & Suspension Tech',
-    'Lube & Tire Specialist',
-    'Apprentice Technician',
-];
 
 const INITIAL_STAFF_FORM = {
     staff_name: '',
@@ -55,10 +45,24 @@ export default function Staff() {
     const [formData, setFormData] = useState(INITIAL_STAFF_FORM);
     const [showPassword, setShowPassword] = useState(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const notificationTimerRef = useRef(null);
 
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4500);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 4500);
+    };
+
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
+
+    const handleOpenModal = () => {
+        setFormData(INITIAL_STAFF_FORM);
+        setShowPassword(false);
+        setIsModalOpen(true);
     };
 
     const fetchStaff = async () => {
@@ -147,7 +151,7 @@ export default function Staff() {
         const staffId = Number(member.staff_id || member.id);
         const userId = member.user_id;
 
-        // 1. Instant optimistic UI update: immediately reflects state in React
+        // 1. Optimistic UI update
         setStaffList((prevList) =>
             prevList.map((m) => {
                 const mId = Number(m.staff_id || m.id);
@@ -164,45 +168,45 @@ export default function Staff() {
             })
         );
 
-        showNotification(
-            `Staff account for ${member.name} is now ${nextActive ? 'ACTIVE' : 'SUSPENDED'}.`,
-            nextActive ? 'success' : 'warning'
-        );
-
         try {
-            const token = localStorage.getItem('garage_auth_token');
             const headers = {
                 'Content-Type': 'application/json',
-                ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                'X-User-Role': 'admin',
-                'X-User-Email': 'admin@precision.garage',
             };
 
             const calls = [];
-            // Update staff status (updates staff_data and users in DB)
             if (staffId) {
                 calls.push(
                     fetch(`${API_BASE_URL}/staff/${staffId}/status`, {
                         method: 'PATCH',
                         headers,
                         body: JSON.stringify({ is_active: nextActive }),
-                    }).catch(() => null)
+                    })
                 );
             }
 
-            // Also update users endpoint if user_id linked
             if (userId) {
                 calls.push(
                     fetch(`${API_BASE_URL}/users/${userId}/status`, {
                         method: 'PATCH',
                         headers,
                         body: JSON.stringify({ is_active: nextActive }),
-                    }).catch(() => null)
+                    })
                 );
             }
 
-            await Promise.all(calls);
-            // Refresh live data in background
+            const responses = await Promise.all(calls);
+            const failedRes = responses.find((r) => !r.ok);
+            if (failedRes) {
+                const errJson = await failedRes.json().catch(() => null);
+                await fetchStaff();
+                showNotification(errJson?.error || 'Could not update staff account status.', 'error');
+                return;
+            }
+
+            showNotification(
+                `Staff account for ${member.name} is now ${nextActive ? 'ACTIVE' : 'SUSPENDED'}.`,
+                nextActive ? 'success' : 'warning'
+            );
             await fetchStaff();
         } catch (err) {
             console.error('Failed to sync status with server:', err);
@@ -356,7 +360,7 @@ export default function Staff() {
                             <button
                                 type="button"
                                 className="primary-btn"
-                                onClick={() => setIsModalOpen(true)}
+                                onClick={handleOpenModal}
                             >
                                 <PersonAddIcon fontSize="small" />
                                 <span>ADD STAFF MEMBER</span>
@@ -572,7 +576,7 @@ export default function Staff() {
                             <button
                                 type="button"
                                 className="quick-add-card"
-                                onClick={() => setIsModalOpen(true)}
+                                onClick={handleOpenModal}
                             >
                                 <div className="add-icon-circle">
                                     <AddIcon fontSize="medium" />

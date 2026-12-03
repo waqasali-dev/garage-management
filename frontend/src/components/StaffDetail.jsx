@@ -1,10 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import StyledLoading from './StyledLoading';
 import VehicleVisual from './VehicleVisual';
 import { API_BASE_URL } from '../config/api';
+import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
+import { STAFF_ROLE_OPTIONS } from '../constants/staffRoles';
 
 // Material Icons
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
@@ -32,20 +34,24 @@ import ViewListIcon from '@mui/icons-material/ViewList';
 
 import './css/StaffDetail.css';
 
-const STAFF_ROLE_OPTIONS = [
-    'Lead Technician',
-    'Master Mechanic',
-    'Diagnostics Specialist',
-    'Electrical & Hybrid Tech',
-    'Service Advisor',
-    'Brake & Suspension Tech',
-    'Lube & Tire Specialist',
-    'Apprentice Technician',
-];
+const getLocalYearMonth = (val) => {
+    if (!val) return '';
+    const d = new Date(val);
+    if (isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const getLocalDateStr = (val) => {
+    if (!val) return '';
+    const d = new Date(val);
+    if (isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 export default function StaffDetail() {
     const { id } = useParams();
     const navigate = useNavigate();
+    const { user, isAdmin, isStaff } = useAuth();
     const { formatCurrency, currency } = useCurrency();
 
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
@@ -75,21 +81,49 @@ export default function StaffDetail() {
         hourly_rate: '45.00',
     });
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const notificationTimerRef = useRef(null);
+    const fetchAbortRef = useRef(null);
+
+    const targetStaffId = id
+        ? id.replace('#', '')
+        : isStaff && user?.staff_id
+        ? String(user.staff_id)
+        : '';
 
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4000);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 4000);
     };
 
-    const fetchStaffProfile = async () => {
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+            if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        };
+    }, []);
+
+    const fetchStaffProfile = async (overrideId = null) => {
+        const lookupId = overrideId || targetStaffId;
+        if (!lookupId) {
+            setIsLoading(false);
+            return;
+        }
+        if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        const controller = new AbortController();
+        fetchAbortRef.current = controller;
         setIsLoading(true);
         try {
-            const cleanId = id ? id.replace('#', '') : '';
-            const res = await fetch(`${API_BASE_URL}/staff/${cleanId}/profile`);
+            const res = await fetch(`${API_BASE_URL}/staff/${encodeURIComponent(lookupId)}/profile`, {
+                signal: controller.signal,
+            });
             if (!res.ok) {
                 // Fallback to /api/staff/:id
-                const fallbackRes = await fetch(`${API_BASE_URL}/staff/${cleanId}`);
+                const fallbackRes = await fetch(`${API_BASE_URL}/staff/${encodeURIComponent(lookupId)}`, {
+                    signal: controller.signal,
+                });
                 if (!fallbackRes.ok) {
+                    setProfile(null);
                     showNotification('Employee profile not found.', 'error');
                     return;
                 }
@@ -107,10 +141,13 @@ export default function StaffDetail() {
                 syncEditFormData(json.data.staff);
             }
         } catch (err) {
+            if (err.name === 'AbortError') return;
             console.error('Error fetching employee profile:', err);
             showNotification(`Server error: ${err.message}`, 'error');
         } finally {
-            setIsLoading(false);
+            if (fetchAbortRef.current === controller) {
+                setIsLoading(false);
+            }
         }
     };
 
@@ -126,16 +163,23 @@ export default function StaffDetail() {
     };
 
     useEffect(() => {
-        if (id) {
-            fetchStaffProfile();
+        if (!targetStaffId) {
+            setIsLoading(false);
+            navigate(isAdmin ? '/staff' : '/staff/dashboard', { replace: true });
+            return;
         }
+        if (isStaff && !isAdmin && user?.staff_id && String(user.staff_id) !== String(targetStaffId)) {
+            navigate(`/staff/${user.staff_id}`, { replace: true });
+            return;
+        }
+        fetchStaffProfile(targetStaffId);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [id]);
+    }, [id, isAdmin, isStaff, user?.staff_id]);
 
     const handleToggleStatus = async () => {
-        if (!profile || !profile.staff) return;
-        const currentActive = profile.staff.is_active;
-        const nextActive = !currentActive;
+        if (!isAdmin || !profile || !profile.staff) return;
+        const previousActive = profile.staff.is_active;
+        const nextActive = !previousActive;
         const staffId = profile.staff.staff_id || profile.staff.id;
 
         // Optimistic UI update
@@ -149,22 +193,32 @@ export default function StaffDetail() {
             },
         }));
 
-        showNotification(
-            `Staff account for ${profile.staff.full_name} is now ${nextActive ? 'ACTIVE' : 'SUSPENDED'}.`,
-            nextActive ? 'success' : 'warning'
-        );
-
         try {
-            const token = localStorage.getItem('garage_auth_token');
-            await fetch(`${API_BASE_URL}/staff/${staffId}/status`, {
+            const res = await fetch(`${API_BASE_URL}/staff/${encodeURIComponent(staffId)}/status`, {
                 method: 'PATCH',
                 headers: {
                     'Content-Type': 'application/json',
-                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                    'X-User-Role': 'admin',
                 },
                 body: JSON.stringify({ is_active: nextActive }),
             });
+            const json = await res.json().catch(() => null);
+            if (!res.ok) {
+                setProfile((prev) => ({
+                    ...prev,
+                    staff: {
+                        ...prev.staff,
+                        is_active: previousActive,
+                        is_suspended: !previousActive,
+                        account_active: previousActive,
+                    },
+                }));
+                showNotification(json?.error || 'Could not update staff status.', 'error');
+                return;
+            }
+            showNotification(
+                `Staff account for ${profile.staff.full_name || profile.staff.name} is now ${nextActive ? 'ACTIVE' : 'SUSPENDED'}.`,
+                nextActive ? 'success' : 'warning'
+            );
             fetchStaffProfile();
         } catch (err) {
             console.error('Failed to sync status with server:', err);
@@ -227,8 +281,8 @@ export default function StaffDetail() {
                     <p style={{ color: 'var(--text-muted)', fontFamily: 'JetBrains Mono' }}>
                         Employee profile not found.
                     </p>
-                    <button className="primary-btn" onClick={() => navigate('/staff')}>
-                        Back to Staff Directory
+                    <button className="primary-btn" onClick={() => navigate(isAdmin ? '/staff' : '/staff/dashboard')}>
+                        {isAdmin ? 'Back to Staff Directory' : 'Back to Staff Hub'}
                     </button>
                 </div>
             </div>
@@ -277,19 +331,19 @@ export default function StaffDetail() {
             if (wo.status !== woFilter) return false;
         }
 
-        // 2. Month preset filter
+        // 2. Month preset filter (local time consistent with availableMonths)
         if (selectedMonth !== 'all') {
-            const woMonth = wo.year_month || (wo.created_at ? new Date(wo.created_at).toISOString().slice(0, 7) : '');
+            const woMonth = getLocalYearMonth(wo.created_at) || wo.year_month || '';
             if (woMonth !== selectedMonth) return false;
         }
 
-        // 3. Custom Date Range filter
+        // 3. Custom Date Range filter (local time)
         if (customStartDate) {
-            const woDate = wo.date_raw || (wo.created_at ? new Date(wo.created_at).toISOString().slice(0, 10) : '');
+            const woDate = getLocalDateStr(wo.created_at) || wo.date_raw || '';
             if (woDate < customStartDate) return false;
         }
         if (customEndDate) {
-            const woDate = wo.date_raw || (wo.created_at ? new Date(wo.created_at).toISOString().slice(0, 10) : '');
+            const woDate = getLocalDateStr(wo.created_at) || wo.date_raw || '';
             if (woDate > customEndDate) return false;
         }
 
@@ -337,11 +391,13 @@ export default function StaffDetail() {
             <div
                 key={wo.work_order_id}
                 className="staff-wo-item"
-                onClick={() => navigate(`/work-orders/${wo.work_order_id}`)}
+                onClick={() =>
+                    navigate(isAdmin ? `/work-orders/${wo.work_order_id}` : `/staff/work-orders/${wo.work_order_id}`)
+                }
             >
                 <div className="wo-item-left">
                     <VehicleVisual
-                        vehicleType={wo.vehicle_type}
+                        type={wo.vehicle_type}
                         make={wo.make}
                         model={wo.model}
                         size="xs"
@@ -374,8 +430,8 @@ export default function StaffDetail() {
                 </div>
 
                 <div className="wo-item-right">
-                    <span className={`status-pill pill-${wo.status}`}>
-                        {wo.status.replace('_', ' ').toUpperCase()}
+                    <span className={`status-pill pill-${wo.status || 'received'}`}>
+                        {(wo.status || 'received').replace(/_/g, ' ').toUpperCase()}
                     </span>
                     <span className="wo-item-cost font-mono">
                         {formatCurrency(wo.total_cost || 0)}
@@ -428,39 +484,46 @@ export default function StaffDetail() {
 
                         {/* Context Navigation Bar */}
                         <div className="context-nav-bar">
-                            <Link to="/staff" className="back-link">
+                            <Link to={isAdmin ? '/staff' : '/staff/dashboard'} className="back-link">
                                 <ArrowBackIcon fontSize="small" />
-                                <span>Back to Staff Directory</span>
+                                <span>{isAdmin ? 'Back to Staff Directory' : 'Back to Staff Hub'}</span>
                             </Link>
 
                             <div className="nav-actions">
-                                <button
-                                    type="button"
-                                    className="btn-secondary"
-                                    onClick={() => setIsEditModalOpen(true)}
-                                >
-                                    <EditIcon fontSize="small" />
-                                    <span>Edit Details</span>
-                                </button>
+                                {isAdmin && (
+                                    <>
+                                        <button
+                                            type="button"
+                                            className="btn-secondary"
+                                            onClick={() => {
+                                                syncEditFormData(staff);
+                                                setIsEditModalOpen(true);
+                                            }}
+                                        >
+                                            <EditIcon fontSize="small" />
+                                            <span>Edit Details</span>
+                                        </button>
 
-                                {isSuspended ? (
-                                    <button
-                                        type="button"
-                                        className="btn-success-outline"
-                                        onClick={handleToggleStatus}
-                                    >
-                                        <CheckCircleIcon fontSize="small" />
-                                        <span>Reactivate Account</span>
-                                    </button>
-                                ) : (
-                                    <button
-                                        type="button"
-                                        className="btn-danger-outline"
-                                        onClick={handleToggleStatus}
-                                    >
-                                        <BlockIcon fontSize="small" />
-                                        <span>Suspend Account</span>
-                                    </button>
+                                        {isSuspended ? (
+                                            <button
+                                                type="button"
+                                                className="btn-success-outline"
+                                                onClick={handleToggleStatus}
+                                            >
+                                                <CheckCircleIcon fontSize="small" />
+                                                <span>Reactivate Account</span>
+                                            </button>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                className="btn-danger-outline"
+                                                onClick={handleToggleStatus}
+                                            >
+                                                <BlockIcon fontSize="small" />
+                                                <span>Suspend Account</span>
+                                            </button>
+                                        )}
+                                    </>
                                 )}
 
                                 <Link to="/intake" className="btn-secondary" style={{ textDecoration: 'none' }}>
@@ -740,7 +803,7 @@ export default function StaffDetail() {
                                                 <div key={car.vehicle_id} className="managed-car-card">
                                                     <div className="car-card-header">
                                                         <VehicleVisual
-                                                            vehicleType={car.vehicle_type}
+                                                            type={car.vehicle_type}
                                                             make={car.make}
                                                             model={car.model}
                                                             size="sm"
@@ -793,7 +856,13 @@ export default function StaffDetail() {
                                                             <button
                                                                 type="button"
                                                                 className="car-link-btn font-mono"
-                                                                onClick={() => navigate(`/work-orders/${car.latest_work_order_id}`)}
+                                                                onClick={() =>
+                                                                    navigate(
+                                                                        isAdmin
+                                                                            ? `/work-orders/${car.latest_work_order_id}`
+                                                                            : `/staff/work-orders/${car.latest_work_order_id}`
+                                                                    )
+                                                                }
                                                             >
                                                                 <span>View Order ({car.latest_work_order_id})</span>
                                                                 <span>→</span>
@@ -994,7 +1063,7 @@ export default function StaffDetail() {
                                                 {task.make && (
                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                                         <VehicleVisual
-                                                            vehicleType={task.vehicle_type}
+                                                            type={task.vehicle_type}
                                                             make={task.make}
                                                             model={task.model}
                                                             size="xs"

@@ -3,6 +3,7 @@ import pool from "../db.js";
 import { getCache, setCache, deleteCachePattern } from "../redis.js";
 import { authenticateToken, requireRole } from "../middleware/auth.js";
 import { cleanupExpiredScheduledTasks } from "../services/scheduleCleanup.js";
+import { combineDateTime, toPgDateString, toPgTimeString, toTimeHHMM } from "../utils/dateTime.js";
 
 const router = express.Router();
 
@@ -230,6 +231,7 @@ router.post("/cleanup-expired", requireRole(["admin"]), async (req, res) => {
 // PATCH / PUT /api/schedules/:id - Update scheduled task
 const handleUpdateScheduleTask = async (req, res) => {
     const { id } = req.params;
+    const body = req.body || {};
     const {
         task_title,
         task_description,
@@ -241,9 +243,23 @@ const handleUpdateScheduleTask = async (req, res) => {
         end_time,
         duration_hours,
         assigned_staff_id,
-    } = req.body;
+    } = body;
 
+    const hasBay = Object.prototype.hasOwnProperty.call(body, "bay_assigned") && bay_assigned !== undefined;
+    const hasStaff = Object.prototype.hasOwnProperty.call(body, "assigned_staff_id") && assigned_staff_id !== undefined;
+    const cleanBay = hasBay ? (String(bay_assigned || "").trim() || null) : null;
+    const parsedStaffId = hasStaff && assigned_staff_id !== "" && assigned_staff_id !== null
+        ? parseInt(assigned_staff_id, 10)
+        : null;
+
+    if (hasStaff && assigned_staff_id !== "" && assigned_staff_id !== null && isNaN(parsedStaffId)) {
+        return res.status(400).json({ error: "Invalid assigned_staff_id" });
+    }
+
+    const client = await pool.connect();
     try {
+        await client.query("BEGIN");
+
         const query = `
             UPDATE scheduled_tasks
             SET
@@ -251,61 +267,74 @@ const handleUpdateScheduleTask = async (req, res) => {
                 task_description = COALESCE($2, task_description),
                 priority = COALESCE($3, priority),
                 status = COALESCE($4, status),
-                bay_assigned = COALESCE($5, bay_assigned),
-                scheduled_date = COALESCE($6, scheduled_date),
-                start_time = COALESCE($7::TIME, start_time),
-                end_time = COALESCE($8::TIME, end_time),
-                duration_hours = COALESCE($9, duration_hours),
-                assigned_staff_id = COALESCE($10, assigned_staff_id),
+                bay_assigned = CASE WHEN $5::BOOLEAN THEN $6 ELSE bay_assigned END,
+                scheduled_date = COALESCE($7::DATE, scheduled_date),
+                start_time = COALESCE($8::TIME, start_time),
+                end_time = COALESCE($9::TIME, end_time),
+                duration_hours = COALESCE($10, duration_hours),
+                assigned_staff_id = CASE WHEN $11::BOOLEAN THEN $12::INT ELSE assigned_staff_id END,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE task_id = $11
+            WHERE task_id = $13
             RETURNING *;
         `;
-        const result = await pool.query(query, [
+        const result = await client.query(query, [
             task_title ? task_title.trim() : null,
             task_description !== undefined ? task_description : null,
             priority || null,
             status || null,
-            bay_assigned || null,
-            scheduled_date || null,
-            start_time || null,
-            end_time || null,
+            hasBay,
+            cleanBay,
+            toPgDateString(scheduled_date),
+            toPgTimeString(start_time),
+            toPgTimeString(end_time),
             duration_hours ? parseFloat(duration_hours) : null,
-            assigned_staff_id ? parseInt(assigned_staff_id, 10) : null,
+            hasStaff,
+            parsedStaffId,
             id,
         ]);
 
         if (result.rows.length === 0) {
+            await client.query("ROLLBACK");
             return res.status(404).json({ error: "Scheduled task not found" });
         }
         const task = result.rows[0];
+        const taskDateStr = toPgDateString(task.scheduled_date);
+        const taskStartTime = toPgTimeString(task.start_time);
+        const taskEndTime = toPgTimeString(task.end_time);
+
+        if (taskStartTime && taskEndTime && taskStartTime >= taskEndTime) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ error: "End time must be after start time." });
+        }
 
         if (task.work_order_id) {
-            const schedStart = task.scheduled_date && task.start_time ? `${task.scheduled_date}T${task.start_time}:00` : null;
-            const schedEnd = task.scheduled_date && task.end_time ? `${task.scheduled_date}T${task.end_time}:00` : null;
+            const schedStart = combineDateTime(taskDateStr, taskStartTime);
+            const schedEnd = combineDateTime(taskDateStr, taskEndTime);
 
-            await pool.query(
+            await client.query(
                 `UPDATE work_order_data
-                 SET bay_assigned = COALESCE($1, bay_assigned),
-                     scheduled_start = COALESCE($2::TIMESTAMP, scheduled_start),
-                     scheduled_end = COALESCE($3::TIMESTAMP, scheduled_end),
-                     assigned_staff_id = COALESCE($4, assigned_staff_id),
+                 SET bay_assigned = CASE WHEN $1::BOOLEAN THEN $2 ELSE bay_assigned END,
+                     scheduled_start = COALESCE($3::TIMESTAMP, scheduled_start),
+                     scheduled_end = COALESCE($4::TIMESTAMP, scheduled_end),
+                     assigned_staff_id = CASE WHEN $5::BOOLEAN THEN $6::INT ELSE assigned_staff_id END,
                      updated_at = CURRENT_TIMESTAMP
-                 WHERE work_order_id = $5;`,
-                [task.bay_assigned, schedStart, schedEnd, task.assigned_staff_id, task.work_order_id]
+                 WHERE work_order_id = $7;`,
+                [hasBay, task.bay_assigned, schedStart, schedEnd, hasStaff, task.assigned_staff_id, task.work_order_id]
             );
 
-            await pool.query(
+            await client.query(
                 `UPDATE appointments
                  SET bay_id = COALESCE($1, bay_id),
                      appointment_date = COALESCE($2::DATE, appointment_date),
                      start_time = COALESCE($3::TIME, start_time),
                      end_time = COALESCE($4::TIME, end_time),
                      updated_at = CURRENT_TIMESTAMP
-                 WHERE work_order_id = $5;`,
-                [task.bay_assigned, task.scheduled_date, task.start_time, task.end_time, task.work_order_id]
+                 WHERE work_order_id = $5 AND status NOT IN ('cancelled', 'completed', 'no_show');`,
+                [task.bay_assigned, taskDateStr, taskStartTime, taskEndTime, task.work_order_id]
             );
         }
+
+        await client.query("COMMIT");
 
         await deleteCachePattern("garage:cache:appointments:*");
         await deleteCachePattern("garage:cache:schedules:*");
@@ -315,10 +344,18 @@ const handleUpdateScheduleTask = async (req, res) => {
         await deleteCachePattern("garage:cache:owner:*");
         await deleteCachePattern("garage:cache:bays:*");
 
-        res.json({ success: true, message: "Task updated successfully", data: task });
+        res.json({ success: true, message: "Task updated successfully", data: {
+            ...task,
+            scheduled_date: taskDateStr,
+            start_time: toTimeHHMM(taskStartTime) || task.start_time,
+            end_time: toTimeHHMM(taskEndTime) || task.end_time,
+        } });
     } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
         console.error("Error updating scheduled task:", err);
         res.status(500).json({ error: "Failed to update scheduled task", details: err.message });
+    } finally {
+        client.release();
     }
 };
 
@@ -328,34 +365,52 @@ router.put("/:id", handleUpdateScheduleTask);
 // DELETE /api/schedules/:id - Delete scheduled task (Admin only)
 router.delete("/:id", requireRole(["admin"]), async (req, res) => {
     const { id } = req.params;
+    const client = await pool.connect();
 
     try {
-        const result = await pool.query("DELETE FROM scheduled_tasks WHERE task_id = $1 RETURNING *;", [id]);
+        await client.query("BEGIN");
+
+        const result = await client.query("DELETE FROM scheduled_tasks WHERE task_id = $1 RETURNING *;", [id]);
         if (result.rows.length === 0) {
+            await client.query("ROLLBACK");
             return res.status(404).json({ error: "Scheduled task not found" });
         }
         const task = result.rows[0];
 
         if (task.work_order_id) {
-            // Mark linked appointment as cancelled
-            await pool.query("UPDATE appointments SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE work_order_id = $1;", [task.work_order_id]);
-
-            // Revert work order if it was scheduled
-            await pool.query(
-                `UPDATE work_order_data
-                 SET status = 'received',
-                     bay_assigned = NULL,
-                     scheduled_start = NULL,
-                     scheduled_end = NULL,
-                     updated_at = CURRENT_TIMESTAMP
-                 WHERE work_order_id = $1 AND status = 'scheduled';`,
+            const woStateRes = await client.query(
+                "SELECT status FROM work_order_data WHERE work_order_id = $1 FOR UPDATE;",
                 [task.work_order_id]
             );
+            const wasScheduledWo = woStateRes.rows[0]?.status === "scheduled";
+
+            // Mark linked appointment as cancelled (may trigger fn_sync_appointment_to_work_order)
+            await client.query(
+                "UPDATE appointments SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE work_order_id = $1 AND status NOT IN ('cancelled', 'completed', 'no_show');",
+                [task.work_order_id]
+            );
+
+            // Revert work order if it was scheduled before trigger fired
+            if (wasScheduledWo) {
+                await client.query(
+                    `UPDATE work_order_data
+                     SET status = 'received',
+                         bay_assigned = NULL,
+                         scheduled_start = NULL,
+                         scheduled_end = NULL,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE work_order_id = $1 AND status IN ('scheduled', 'cancelled');`,
+                    [task.work_order_id]
+                );
+            }
         }
+
+        await client.query("COMMIT");
 
         await deleteCachePattern("garage:cache:appointments:*");
         await deleteCachePattern("garage:cache:schedules:*");
         await deleteCachePattern("garage:cache:workorder:*");
+        await deleteCachePattern("garage:cache:workorders:*");
         await deleteCachePattern("garage:cache:vehicle:*");
         await deleteCachePattern("garage:cache:vehicles:*");
         await deleteCachePattern("garage:cache:owner:*");
@@ -363,8 +418,11 @@ router.delete("/:id", requireRole(["admin"]), async (req, res) => {
 
         res.json({ success: true, message: "Scheduled task deleted and bay slot freed", data: task });
     } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
         console.error("Error deleting scheduled task:", err);
         res.status(500).json({ error: "Failed to delete scheduled task", details: err.message });
+    } finally {
+        client.release();
     }
 });
 

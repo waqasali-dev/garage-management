@@ -17,14 +17,35 @@ export default function AIChatReports() {
 
     const chatEndRef = useRef(null);
     const textareaRef = useRef(null);
+    const isMountedRef = useRef(true);
+    const chatAbortControllerRef = useRef(null);
+    const sessionEpochRef = useRef(0);
+    const copyTimerRef = useRef(null);
 
-    // Fetch suggestion chips for Admin only (Owners do not have suggestions)
+    const canAccessSuggestions = Boolean(user) && !isStaff;
+
     useEffect(() => {
-        if (!isAdmin) {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            sessionEpochRef.current += 1;
+            if (chatAbortControllerRef.current) {
+                chatAbortControllerRef.current.abort();
+            }
+            if (copyTimerRef.current) {
+                clearTimeout(copyTimerRef.current);
+            }
+        };
+    }, []);
+
+    // Fetch role-tailored suggestion chips for Admin and Owner accounts
+    useEffect(() => {
+        if (!canAccessSuggestions) {
             setSuggestions([]);
             return;
         }
 
+        const controller = new AbortController();
         const fetchSuggestions = async () => {
             try {
                 const savedToken = token || localStorage.getItem('garage_auth_token');
@@ -35,18 +56,24 @@ export default function AIChatReports() {
 
                 const res = await fetch(`${API_BASE_URL}/ai/suggestions`, {
                     headers: reqHeaders,
+                    signal: controller.signal,
                 });
-                if (res.ok) {
+                if (res.ok && isMountedRef.current && !controller.signal.aborted) {
                     const data = await res.json();
-                    setSuggestions(data.suggestions || []);
+                    if (isMountedRef.current && !controller.signal.aborted) {
+                        setSuggestions(data.suggestions || []);
+                    }
                 }
             } catch (err) {
-                console.warn('Could not load AI suggestions:', err);
+                if (err.name !== 'AbortError') {
+                    console.warn('Could not load AI suggestions:', err);
+                }
             }
         };
 
         fetchSuggestions();
-    }, [user, token, isAdmin]);
+        return () => controller.abort();
+    }, [user, token, canAccessSuggestions]);
 
     // Auto-scroll chat to bottom
     useEffect(() => {
@@ -58,6 +85,13 @@ export default function AIChatReports() {
         const queryText = (textToSend || promptInput).trim();
         if (!queryText || isLoading) return;
 
+        if (chatAbortControllerRef.current) {
+            chatAbortControllerRef.current.abort();
+        }
+        const controller = new AbortController();
+        chatAbortControllerRef.current = controller;
+        const requestEpoch = sessionEpochRef.current;
+
         const userMsg = {
             id: 'msg_user_' + Date.now(),
             role: 'user',
@@ -65,8 +99,12 @@ export default function AIChatReports() {
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         };
 
-        const newMessages = [...messages, userMsg];
-        setMessages(newMessages);
+        const chatHistory = messages.map((m) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: m.content,
+        }));
+
+        setMessages((prev) => [...prev, userMsg]);
         setPromptInput('');
         setIsLoading(true);
         setStatusMessage('Precision AI is analyzing your inquiry...');
@@ -77,12 +115,6 @@ export default function AIChatReports() {
 
         try {
             const savedToken = token || localStorage.getItem('garage_auth_token');
-
-            // Format previous history for context
-            const chatHistory = messages.map((m) => ({
-                role: m.role === 'assistant' ? 'assistant' : 'user',
-                content: m.content,
-            }));
 
             const reqHeaders = {
                 'Content-Type': 'application/json',
@@ -96,8 +128,9 @@ export default function AIChatReports() {
                 headers: reqHeaders,
                 body: JSON.stringify({
                     prompt: queryText,
-                    chatHistory: chatHistory,
+                    chatHistory,
                 }),
+                signal: controller.signal,
             });
 
             if (!response.ok) {
@@ -106,6 +139,9 @@ export default function AIChatReports() {
             }
 
             const data = await response.json();
+            if (!isMountedRef.current || controller.signal.aborted || sessionEpochRef.current !== requestEpoch) {
+                return;
+            }
 
             // Sanitize response to guarantee pure Markdown without raw JSON wrappers
             const rawContent = data.answer || 'Completed inquiry.';
@@ -136,8 +172,11 @@ export default function AIChatReports() {
                 timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             };
 
-            setMessages([...newMessages, aiMsg]);
+            setMessages((prev) => [...prev, aiMsg]);
         } catch (err) {
+            if (err.name === 'AbortError' || !isMountedRef.current || sessionEpochRef.current !== requestEpoch) {
+                return;
+            }
             const errorMsg = {
                 id: 'msg_err_' + Date.now(),
                 role: 'assistant',
@@ -145,10 +184,15 @@ export default function AIChatReports() {
                 isSevere: false,
                 timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             };
-            setMessages([...newMessages, errorMsg]);
+            setMessages((prev) => [...prev, errorMsg]);
         } finally {
-            setIsLoading(false);
-            setStatusMessage('');
+            if (isMountedRef.current && sessionEpochRef.current === requestEpoch) {
+                setIsLoading(false);
+                setStatusMessage('');
+            }
+            if (chatAbortControllerRef.current === controller) {
+                chatAbortControllerRef.current = null;
+            }
         }
     };
 
@@ -184,7 +228,10 @@ export default function AIChatReports() {
                 if (!successful) throw new Error('Copy command failed');
             }
             setCopiedIndex(idx);
-            setTimeout(() => setCopiedIndex(null), 2500);
+            if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = setTimeout(() => {
+                if (isMountedRef.current) setCopiedIndex(null);
+            }, 2500);
         } catch (err) {
             console.warn('Failed to copy content to clipboard:', err);
         }
@@ -192,7 +239,14 @@ export default function AIChatReports() {
 
     const handleClearChat = () => {
         if (window.confirm('Are you sure you want to clear this conversation history?')) {
+            sessionEpochRef.current += 1;
+            if (chatAbortControllerRef.current) {
+                chatAbortControllerRef.current.abort();
+                chatAbortControllerRef.current = null;
+            }
             setMessages([]);
+            setIsLoading(false);
+            setStatusMessage('');
         }
     };
 
@@ -294,8 +348,8 @@ export default function AIChatReports() {
                                     </span>
                                 </div>
 
-                                {/* Preset Suggestions Grid - Available ONLY for Admin */}
-                                {isAdmin && suggestions.length > 0 && (
+                                {/* Preset Suggestions Grid - Available for both Admin and Owner */}
+                                {suggestions.length > 0 && (
                                     <div className="welcome-suggestions-section">
                                         <span className="suggestions-title">💡 Quick Start Prompt Recommendations:</span>
                                         <div className="suggestions-grid">

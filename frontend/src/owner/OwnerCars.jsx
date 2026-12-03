@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import React, { useState, useEffect, useRef } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import Sidebar from '../components/Sidebar';
 import StyledLoading from '../components/StyledLoading';
 import DirectionsCarIcon from '@mui/icons-material/DirectionsCar';
@@ -42,9 +42,10 @@ const DEFAULT_BAYS = [
 ];
 
 export default function OwnerCars() {
-    const { user } = useAuth();
+    const { user, isAdmin, isStaff } = useAuth();
     const { formatCurrency } = useCurrency();
     const location = useLocation();
+    const navigate = useNavigate();
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
     const [vehicles, setVehicles] = useState([]);
     const [bays, setBays] = useState(DEFAULT_BAYS);
@@ -72,11 +73,23 @@ export default function OwnerCars() {
     const [slotMeta, setSlotMeta] = useState({ shifts: [], breaks: [], isOpen: true, reason: '' });
     const [isSlotsLoading, setIsSlotsLoading] = useState(false);
     const [isBookingSubmitting, setIsBookingSubmitting] = useState(false);
+    const notificationTimerRef = useRef(null);
+    const slotsAbortRef = useRef(null);
 
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) {
+            clearTimeout(notificationTimerRef.current);
+        }
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 5000);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 5000);
     };
+
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+            if (slotsAbortRef.current) slotsAbortRef.current.abort();
+        };
+    }, []);
 
     const fetchCustomerAppointments = async () => {
         try {
@@ -180,7 +193,10 @@ export default function OwnerCars() {
                         setBays(activeBays);
                         setBookingForm((prev) => ({
                             ...prev,
-                            bay_id: prev.bay_id || activeBays[0].bay_id,
+                            bay_id:
+                                prev.bay_id && activeBays.some((b) => b.bay_id === prev.bay_id)
+                                    ? prev.bay_id
+                                    : activeBays[0].bay_id,
                         }));
                     }
                 }
@@ -194,44 +210,58 @@ export default function OwnerCars() {
     const fetchAvailableSlots = async (bayId, date) => {
         const targetBayId = bayId || bookingForm.bay_id || bays[0]?.bay_id || 'B1';
         const targetDate = date || bookingForm.appointment_date || initialBookingDate;
+        if (slotsAbortRef.current) {
+            slotsAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        slotsAbortRef.current = controller;
         setIsSlotsLoading(true);
         try {
-            const res = await fetch(`${API_BASE_URL}/bays/${encodeURIComponent(targetBayId)}/available-slots?date=${targetDate}`);
-            if (res.ok) {
-                const json = await res.json();
-                if (json.success) {
-                    setSlotMeta({
-                        shifts: json.operating_shifts || [],
-                        breaks: json.breaks || [],
-                        isOpen: json.isOpen !== false,
-                        reason: json.reason || '',
-                    });
-                    if (json.isOpen === false) {
-                        setAvailableSlots([]);
-                        return;
-                    }
-                    if (Array.isArray(json.slots)) {
-                        setAvailableSlots(json.slots);
-                        return;
-                    }
+            const res = await fetch(
+                `${API_BASE_URL}/bays/${encodeURIComponent(targetBayId)}/available-slots?date=${targetDate}`,
+                { signal: controller.signal }
+            );
+            const json = await res.json().catch(() => null);
+            if (res.ok && json?.success) {
+                setSlotMeta({
+                    shifts: json.operating_shifts || [],
+                    breaks: json.breaks || [],
+                    isOpen: json.isOpen !== false,
+                    reason: json.reason || '',
+                });
+                if (json.isOpen === false) {
+                    setAvailableSlots([]);
+                    return;
+                }
+                if (Array.isArray(json.slots)) {
+                    setAvailableSlots(json.slots);
+                    return;
                 }
             }
-            // Fallback generated slots if API offline
-            const fallbackSlots = [
-                { slot_id: `${targetBayId}_0800`, start_time: '08:00', end_time: '09:00', is_available: true },
-                { slot_id: `${targetBayId}_0900`, start_time: '09:00', end_time: '10:00', is_available: true },
-                { slot_id: `${targetBayId}_1000`, start_time: '10:00', end_time: '11:00', is_available: true },
-                { slot_id: `${targetBayId}_1100`, start_time: '11:00', end_time: '12:00', is_available: true },
-                { slot_id: `${targetBayId}_1600`, start_time: '16:00', end_time: '17:00', is_available: true },
-                { slot_id: `${targetBayId}_1700`, start_time: '17:00', end_time: '18:00', is_available: true },
-                { slot_id: `${targetBayId}_1800`, start_time: '18:00', end_time: '19:00', is_available: true },
-                { slot_id: `${targetBayId}_1900`, start_time: '19:00', end_time: '20:00', is_available: true },
-            ];
-            setAvailableSlots(fallbackSlots);
+
+            setAvailableSlots([]);
+            setSlotMeta({
+                shifts: [],
+                breaks: [],
+                isOpen: false,
+                reason: json?.error || 'Unable to load available workshop slots. Please try again.',
+            });
+            showNotification(json?.error || 'Failed to check workshop bay slot availability', 'error');
         } catch (err) {
+            if (err.name === 'AbortError') return;
             console.error('Error loading available slots:', err);
+            setAvailableSlots([]);
+            setSlotMeta({
+                shifts: [],
+                breaks: [],
+                isOpen: false,
+                reason: 'Unable to reach workshop scheduling service. Please retry.',
+            });
+            showNotification('Could not connect to scheduling service to check slots', 'error');
         } finally {
-            setIsSlotsLoading(false);
+            if (slotsAbortRef.current === controller) {
+                setIsSlotsLoading(false);
+            }
         }
     };
 
@@ -253,11 +283,12 @@ export default function OwnerCars() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [isBookingModalOpen, bookingForm.bay_id, bookingForm.appointment_date]);
 
-    useEffect(() => {
+    const handleCloseBookingModal = () => {
+        setIsBookingModalOpen(false);
         if (location.search.includes('book=true')) {
-            setIsBookingModalOpen(true);
+            navigate('/owner/cars', { replace: true });
         }
-    }, [location.search]);
+    };
 
     // Open booking modal for a specific vehicle
     const handleOpenBooking = (vehicleId = null) => {
@@ -268,7 +299,7 @@ export default function OwnerCars() {
                     `This vehicle already has an active confirmed appointment booked on ${targetV.upcoming_appointment?.appointment_date || 'scheduled date'} at ${targetV.upcoming_appointment?.start_time || ''}! You cannot book another schedule until that date and time has passed.`,
                     'error'
                 );
-                return;
+                return false;
             }
         }
 
@@ -278,7 +309,7 @@ export default function OwnerCars() {
 
         if (!unbookedVeh) {
             showNotification('No vehicles available to book.', 'error');
-            return;
+            return false;
         }
 
         if (unbookedVeh.has_active_booking && !vehicleId) {
@@ -286,7 +317,7 @@ export default function OwnerCars() {
                 'All your vehicles already have confirmed appointments that have not passed yet.',
                 'error'
             );
-            return;
+            return false;
         }
 
         const targetVehicleId = unbookedVeh.vehicle_id;
@@ -302,8 +333,18 @@ export default function OwnerCars() {
             customer_notes: '',
         });
         setIsBookingModalOpen(true);
-        fetchAvailableSlots(targetBayId, targetDate);
+        return true;
     };
+
+    useEffect(() => {
+        if (!isLoading && location.search.includes('book=true')) {
+            const opened = handleOpenBooking();
+            if (!opened) {
+                navigate('/owner/cars', { replace: true });
+            }
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [location.search, isLoading]);
 
     // Handle Customer Booking Submit
     const handleCustomerBookingSubmit = async (e) => {
@@ -347,7 +388,7 @@ export default function OwnerCars() {
             }
 
             showNotification(json.message || '🎉 Your service appointment has been booked!', 'success');
-            setIsBookingModalOpen(false);
+            handleCloseBookingModal();
             fetchOwnerVehicles();
             fetchCustomerAppointments();
         } catch (err) {
@@ -499,13 +540,13 @@ export default function OwnerCars() {
                                                         {isToday && <span className="today-badge font-mono">TODAY</span>}
                                                     </div>
                                                     <span className={`apt-status-badge ${apt.status === 'confirmed' ? 'status-confirmed' : 'status-pending'}`}>
-                                                        {apt.status.toUpperCase()}
+                                                        {(apt.status || 'pending').toUpperCase()}
                                                     </span>
                                                 </div>
 
                                                 <div className="ticket-car">
                                                     <VehicleVisual
-                                                        vehicleType={apt.vehicle_type}
+                                                        type={apt.vehicle_type}
                                                         make={apt.make}
                                                         model={apt.model}
                                                         size="xs"
@@ -540,9 +581,27 @@ export default function OwnerCars() {
 
                                                 <div className="ticket-footer">
                                                     {apt.work_order_id ? (
-                                                        <Link to={`/work-orders/${apt.work_order_id}`} className="ticket-wo-link font-mono">
-                                                            📋 {apt.work_order_id} →
-                                                        </Link>
+                                                        (() => {
+                                                            const linkedVin =
+                                                                apt.vin ||
+                                                                vehicles.find((v) => v.vehicle_id === apt.vehicle_id)?.vin;
+                                                            const woTarget = isAdmin
+                                                                ? `/work-orders/${apt.work_order_id}`
+                                                                : isStaff
+                                                                ? `/staff/work-orders/${apt.work_order_id}`
+                                                                : linkedVin
+                                                                ? `/owner/history/${encodeURIComponent(linkedVin)}`
+                                                                : null;
+                                                            return woTarget ? (
+                                                                <Link to={woTarget} className="ticket-wo-link font-mono">
+                                                                    📋 {apt.work_order_id} →
+                                                                </Link>
+                                                            ) : (
+                                                                <span className="ticket-wo-link font-mono" style={{ cursor: 'default' }}>
+                                                                    📋 {apt.work_order_id}
+                                                                </span>
+                                                            );
+                                                        })()
                                                     ) : <span></span>}
                                                     <button
                                                         type="button"
@@ -632,7 +691,7 @@ export default function OwnerCars() {
                                             {/* Car Visual Showcase */}
                                             <div className="v-card-hero-showcase">
                                                 <VehicleVisual
-                                                    vehicleType={vehicle.vehicle_type}
+                                                    type={vehicle.vehicle_type}
                                                     make={vehicle.make}
                                                     model={vehicle.model}
                                                     size="md"
@@ -742,9 +801,19 @@ export default function OwnerCars() {
 
                                                 {vehicle.active_work_order_id && (
                                                     <Link
-                                                        to={`/work-orders/${vehicle.active_work_order_id}`}
+                                                        to={
+                                                            isAdmin
+                                                                ? `/work-orders/${vehicle.active_work_order_id}`
+                                                                : isStaff
+                                                                ? `/staff/work-orders/${vehicle.active_work_order_id}`
+                                                                : `/owner/history/${encodeURIComponent(vehicle.vin)}`
+                                                        }
                                                         className="btn-order-secondary"
-                                                        title="Open active repair order"
+                                                        title={
+                                                            isAdmin || isStaff
+                                                                ? 'Open active repair order'
+                                                                : 'View active repair status & history'
+                                                        }
                                                     >
                                                         <span>{vehicle.active_work_order_id}</span>
                                                         <ArrowForwardIcon fontSize="inherit" />
@@ -777,7 +846,7 @@ export default function OwnerCars() {
                             <button
                                 type="button"
                                 className="modal-close-btn"
-                                onClick={() => setIsBookingModalOpen(false)}
+                                onClick={handleCloseBookingModal}
                                 style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer' }}
                             >
                                 <CloseIcon />
@@ -817,7 +886,7 @@ export default function OwnerCars() {
                                 {selectedVehicleObj && !selectedVehicleObj.has_active_booking && (
                                     <div className="booking-vehicle-preview">
                                         <VehicleVisual
-                                            vehicleType={selectedVehicleObj.vehicle_type}
+                                            type={selectedVehicleObj.vehicle_type}
                                             make={selectedVehicleObj.make}
                                             model={selectedVehicleObj.model}
                                             size="sm"
@@ -858,7 +927,6 @@ export default function OwnerCars() {
                                         onChange={(e) => {
                                             const newBay = e.target.value;
                                             setBookingForm((prev) => ({ ...prev, bay_id: newBay, start_time: '', end_time: '' }));
-                                            fetchAvailableSlots(newBay, bookingForm.appointment_date);
                                         }}
                                         required
                                     >
@@ -882,7 +950,6 @@ export default function OwnerCars() {
                                     onChange={(e) => {
                                         const newDate = e.target.value;
                                         setBookingForm((prev) => ({ ...prev, appointment_date: newDate, start_time: '', end_time: '' }));
-                                        fetchAvailableSlots(bookingForm.bay_id, newDate);
                                     }}
                                     required
                                     className="font-mono"
@@ -980,7 +1047,7 @@ export default function OwnerCars() {
                                 <button
                                     type="button"
                                     className="btn-modal-cancel"
-                                    onClick={() => setIsBookingModalOpen(false)}
+                                    onClick={handleCloseBookingModal}
                                     style={{ height: '38px', padding: '0 16px', background: 'none', border: '1px solid var(--border-glass)', borderRadius: '8px', color: 'var(--text-muted)', cursor: 'pointer' }}
                                 >
                                     Cancel
@@ -1036,7 +1103,7 @@ export default function OwnerCars() {
                             <div className="cancel-modal-car-summary">
                                 <div className="cancel-modal-visual-wrap">
                                     <VehicleVisual
-                                        vehicleType={cancellingAppointment.vehicle_type}
+                                        type={cancellingAppointment.vehicle_type}
                                         make={cancellingAppointment.make}
                                         model={cancellingAppointment.model}
                                         size="sm"

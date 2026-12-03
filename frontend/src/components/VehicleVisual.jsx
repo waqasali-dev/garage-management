@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import DirectionsCarFilledIcon from '@mui/icons-material/DirectionsCarFilled';
 import { getVehicleVisual } from '../utils/vehicleVisuals';
 import './css/VehicleVisual.css';
@@ -21,6 +21,7 @@ import './css/VehicleVisual.css';
  */
 export default function VehicleVisual({
     type,
+    vehicleType,
     make = '',
     model = '',
     size = 'md',
@@ -31,7 +32,11 @@ export default function VehicleVisual({
     alt = '',
 }) {
     const [imageError, setImageError] = useState(false);
-    const visual = getVehicleVisual(type, make, model);
+    const visual = getVehicleVisual(type ?? vehicleType, make, model);
+
+    useEffect(() => {
+        setImageError(false);
+    }, [visual.image, visual.webp]);
 
     const containerClasses = [
         'vehicle-visual-container',

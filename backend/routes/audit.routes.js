@@ -10,8 +10,8 @@ router.use(authenticateToken);
 
 // GET /api/audit-logs - Paginated and filtered event stream with telemetry KPIs (Admin only)
 router.get("/", requireRole(["admin"]), async (req, res) => {
-    const limit = parseInt(req.query.limit, 10) || 10;
-    const offset = parseInt(req.query.offset, 10) || 0;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
+    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
     const { range = "ALL", event_type = "all", search = "" } = req.query;
 
     const cacheKey = `garage:cache:audit:logs:${limit}:${offset}:${range}:${event_type}:${search.trim().toLowerCase()}`;
@@ -34,11 +34,20 @@ router.get("/", requireRole(["admin"]), async (req, res) => {
             timeCondition = "a.created_at >= NOW() - INTERVAL '7 days'";
         }
 
-        // Build Event Type Clause (Parameterized to prevent SQL injection)
+        // Build Event Type Clause (Parameterized / category-aware)
         let typeCondition = "1=1";
-        if (event_type && event_type !== "all") {
-            queryParams.push(`%${event_type.trim()}%`);
-            typeCondition = `a.event_type ILIKE $${queryParams.length}`;
+        const normalizedType = String(event_type || "all").trim().toLowerCase();
+        if (normalizedType && normalizedType !== "all") {
+            if (normalizedType === "inventory") {
+                typeCondition = "(a.event_type ILIKE '%PART%' OR a.event_type ILIKE '%INVENTORY%' OR a.event_type ILIKE '%STOCK%')";
+            } else if (normalizedType === "critical") {
+                typeCondition = "(a.event_type ILIKE '%AUTH%' OR a.event_type ILIKE '%CRITICAL%' OR a.event_type ILIKE '%FAILURE%' OR a.event_type ILIKE '%ERROR%' OR a.event_type ILIKE '%SEVERE%')";
+            } else if (normalizedType === "status_change") {
+                typeCondition = "a.event_type ILIKE '%STATUS%'";
+            } else {
+                queryParams.push(`%${normalizedType}%`);
+                typeCondition = `a.event_type ILIKE $${queryParams.length}`;
+            }
         }
 
         // Build Search Clause (Parameterized)
@@ -91,7 +100,7 @@ router.get("/", requireRole(["admin"]), async (req, res) => {
         const statsQuery = `
             SELECT 
                 (SELECT COUNT(*) FROM audit_logs WHERE created_at >= NOW() - INTERVAL '24 hours') AS events_24h,
-                (SELECT COUNT(*) FROM audit_logs WHERE event_type IN ('AUTH_FAILURE', 'CRITICAL', 'ERROR')) AS critical_alerts;
+                (SELECT COUNT(*) FROM audit_logs WHERE event_type ILIKE '%AUTH%' OR event_type ILIKE '%CRITICAL%' OR event_type ILIKE '%FAILURE%' OR event_type ILIKE '%ERROR%' OR event_type ILIKE '%SEVERE%') AS critical_alerts;
         `;
         const statsResult = await pool.query(statsQuery);
 
@@ -131,7 +140,7 @@ router.get("/", requireRole(["admin"]), async (req, res) => {
             let actionText = "recorded event on";
 
             const evt = (log.event_type || "").toUpperCase();
-            if (evt.includes("AUTH") || evt.includes("CRITICAL") || evt.includes("FAILURE")) {
+            if (evt.includes("AUTH") || evt.includes("CRITICAL") || evt.includes("FAILURE") || evt.includes("ERROR") || evt.includes("SEVERE")) {
                 typeCategory = "critical";
                 badgeType = "error";
                 actionText = "triggered";

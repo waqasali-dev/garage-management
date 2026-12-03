@@ -13,6 +13,7 @@ import PictureAsPdfIcon from '@mui/icons-material/PictureAsPdf';
 import SettingsIcon from '@mui/icons-material/Settings';
 import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
+import { useNotification } from '../context/NotificationContext';
 import WorkshopSettingsModal from './WorkshopSettingsModal';
 import { API_BASE_URL } from '../config/api';
 // Local API URL fallback: 'http://localhost:5000/api'
@@ -20,6 +21,7 @@ import { API_BASE_URL } from '../config/api';
 export default function Invoices() {
     const { user, isOwner, isAdmin } = useAuth();
     const { currency, taxPercentage, formatCurrency } = useCurrency();
+    const { showNotification } = useNotification();
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
     const [invoicesList, setInvoicesList] = useState([]);
     const [isLoading, setIsLoading] = useState(true);
@@ -104,14 +106,19 @@ export default function Invoices() {
             if (res.ok && json.success) {
                 setInvoicesList((prev) =>
                     prev.map((inv) =>
-                        inv.invoice_id === invoiceId ? { ...inv, status: newStatus } : inv
+                        inv.invoice_id === invoiceId
+                            ? { ...inv, ...(json.data || {}), status: newStatus }
+                            : inv
                     )
                 );
+                showNotification(`Invoice ${invoiceId} status updated to ${newStatus.toUpperCase()}.`, 'success');
+                fetchInvoices();
             } else {
-                alert(json.error || 'Failed to update invoice status');
+                showNotification(json.error || 'Failed to update invoice status', 'error');
             }
         } catch (err) {
             console.error('Error updating status:', err);
+            showNotification(`Error updating invoice status: ${err.message}`, 'error');
         }
     };
 
@@ -130,6 +137,7 @@ export default function Invoices() {
         if (statusFilter === 'pending') return invStatus === 'pending';
         if (statusFilter === 'paid') return invStatus === 'paid';
         if (statusFilter === 'overdue') return invStatus === 'overdue';
+        if (statusFilter === 'cancelled') return invStatus === 'cancelled';
         return true;
     });
 
@@ -149,6 +157,7 @@ export default function Invoices() {
         .reduce((sum, inv) => sum + parseFloat(inv.total_amount || 0), 0);
 
     const overdueCount = invoicesList.filter((inv) => (inv.status || '').toLowerCase() === 'overdue').length;
+    const cancelledCount = invoicesList.filter((inv) => (inv.status || '').toLowerCase() === 'cancelled').length;
 
     return (
         <div className="invoices-layout">
@@ -262,6 +271,16 @@ export default function Invoices() {
                                             onChange={() => setStatusFilter('overdue')}
                                         />
                                         <span className="text-error-hover">Overdue ({overdueCount})</span>
+                                    </label>
+                                    <label className="radio-label">
+                                        <input
+                                            type="radio"
+                                            name="status"
+                                            value="cancelled"
+                                            checked={statusFilter === 'cancelled'}
+                                            onChange={() => setStatusFilter('cancelled')}
+                                        />
+                                        <span className="text-muted">Cancelled ({cancelledCount})</span>
                                     </label>
                                 </div>
                             </div>
@@ -390,7 +409,7 @@ export default function Invoices() {
                                                     <td>
                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                                             <VehicleVisual
-                                                                vehicleType={inv.vehicle_type}
+                                                                type={inv.vehicle_type}
                                                                 make={inv.make}
                                                                 model={inv.model}
                                                                 size="xs"
@@ -434,13 +453,15 @@ export default function Invoices() {
                                                                         ? '1px solid rgba(255, 216, 95, 0.35)'
                                                                         : '1px solid rgba(255, 255, 255, 0.08)',
                                                             }}
-                                                            title={(inv.status || '').toLowerCase() === 'paid'
-                                                                ? `Settled Invoice: ${parseFloat(inv.tax_percentage !== undefined && inv.tax_percentage !== null ? inv.tax_percentage : taxPercentage)}% VAT permanently locked`
-                                                                : `VAT rate: ${inv.tax_percentage || taxPercentage}%`
-                                                            }
+                                                            title={(() => {
+                                                                const resolvedTax = parseFloat(inv.tax_percentage ?? taxPercentage ?? 5);
+                                                                return (inv.status || '').toLowerCase() === 'paid'
+                                                                    ? `Settled Invoice: ${resolvedTax}% VAT permanently locked`
+                                                                    : `VAT rate: ${resolvedTax}%`;
+                                                            })()}
                                                         >
                                                             {(inv.status || '').toLowerCase() === 'paid' && <span style={{ marginRight: '3px' }}>🔒</span>}
-                                                            {parseFloat(inv.tax_percentage !== undefined && inv.tax_percentage !== null ? inv.tax_percentage : taxPercentage)}% VAT
+                                                            {parseFloat(inv.tax_percentage ?? taxPercentage ?? 5)}% VAT
                                                         </span>
                                                     </td>
                                                     <td className="font-mono amount-text" style={{ color: 'var(--accent-yellow)', fontWeight: 800 }}>

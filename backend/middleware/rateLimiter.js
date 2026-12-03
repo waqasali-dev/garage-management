@@ -21,8 +21,7 @@ export const createRateLimiter = ({
     max = 10,                   // 10 requests default
     message = "Too many requests. Please try again later.",
     keyGenerator = (req) => {
-        const forwarded = req.headers["x-forwarded-for"];
-        const ip = forwarded ? forwarded.split(",")[0].trim() : req.ip || req.socket.remoteAddress || "unknown-ip";
+        const ip = req.ip || req.socket?.remoteAddress || "unknown-ip";
         return `${ip}:${req.baseUrl || ""}${req.path || ""}`;
     },
 } = {}) => {
@@ -71,8 +70,7 @@ export const authLimiter = createRateLimiter({
     max: 10,
     message: "Too many authentication attempts. For your security, this endpoint has been temporarily locked. Please try again in 15 minutes.",
     keyGenerator: (req) => {
-        const forwarded = req.headers["x-forwarded-for"];
-        const ip = forwarded ? forwarded.split(",")[0].trim() : req.ip || "unknown-ip";
+        const ip = req.ip || req.socket?.remoteAddress || "unknown-ip";
         const email = req.body?.email ? String(req.body.email).trim().toLowerCase() : "";
         return `auth:${ip}:${email}`;
     },

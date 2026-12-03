@@ -1,12 +1,12 @@
 import pool from './db.js';
 
-async function migrateScheduled() {
+export async function migrateScheduledStatus() {
     console.log("Checking work_order_status enum and existing scheduled work orders...");
     const client = await pool.connect();
     try {
         await client.query("ALTER TYPE work_order_status ADD VALUE IF NOT EXISTS 'scheduled' AFTER 'received';");
-        
-        // Update work orders that have scheduled_start or active appointments to status = 'scheduled'
+
+        // Update only 'received' work orders with scheduled slots/appointments (never regress diagnosed/in_progress)
         const updateRes = await client.query(`
             UPDATE work_order_data
             SET status = 'scheduled'
@@ -15,22 +15,23 @@ async function migrateScheduled() {
                 OR EXISTS (
                     SELECT 1 FROM appointments a 
                     WHERE a.work_order_id = work_order_data.work_order_id 
-                      AND a.status NOT IN ('cancelled', 'completed')
+                      AND a.status NOT IN ('cancelled', 'completed', 'no_show')
                 )
             )
-            AND status IN ('received', 'diagnosed')
+            AND status = 'received'
             RETURNING work_order_id, vehicle_id, status;
         `);
-        console.log(`✅ Updated ${updateRes.rowCount} work orders to 'scheduled':`, updateRes.rows);
-
-        const checkRes = await client.query("SELECT work_order_id, status, bay_assigned, scheduled_start FROM work_order_data WHERE work_order_id IN ('WO-2026-0011', 'WO-2026-0012');");
-        console.log("Current status of test work orders:", checkRes.rows);
+        console.log(`✅ Updated ${updateRes.rowCount} received work orders to 'scheduled'.`);
     } catch (err) {
         console.error("Migration error:", err.message);
+        throw err;
     } finally {
         client.release();
-        await pool.end();
     }
 }
 
-migrateScheduled();
+if (process.argv[1] && process.argv[1].endsWith('migrate_scheduled_status.js')) {
+    migrateScheduledStatus()
+        .then(() => pool.end())
+        .catch(() => pool.end().finally(() => process.exit(1)));
+}

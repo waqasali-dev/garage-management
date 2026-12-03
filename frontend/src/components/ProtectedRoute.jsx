@@ -1,10 +1,32 @@
 import React from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import StyledLoading from './StyledLoading';
 
 export default function ProtectedRoute({ children, allowedRoles }) {
-    const { isAuthenticated, role, isAdmin } = useAuth();
+    const { isAuthenticated, role, isAdmin, loading } = useAuth();
     const location = useLocation();
+
+    if (loading) {
+        return (
+            <div style={{
+                minHeight: '100vh',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: 'var(--bg-olive-dark, #161e18)',
+            }}>
+                <StyledLoading
+                    message="VERIFYING WORKSHOP SESSION..."
+                    subtitle="Checking authentication and portal permissions"
+                    icon="verified_user"
+                    badge="Auth Check"
+                    variant="fullscreen"
+                    size="lg"
+                />
+            </div>
+        );
+    }
 
     if (!isAuthenticated) {
         // Redirect unauthenticated users to login

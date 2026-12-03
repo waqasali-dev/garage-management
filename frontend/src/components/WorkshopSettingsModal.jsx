@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useCurrency, CURRENCY_PRESETS } from '../context/CurrencyContext';
 import { useNotification } from '../context/NotificationContext';
 import CloseIcon from '@mui/icons-material/Close';
@@ -79,8 +79,20 @@ const timeToMinutes = (timeStr) => {
     return (h || 0) * 60 + (m || 0);
 };
 
+// Helper: Resolve shift end time in minutes, treating midnight "00:00" / "24:00" as 1440 when closing an active shift
+const resolveShiftEndMinutes = (endStr, startStr) => {
+    if (!endStr) return 0;
+    const rawEnd = timeToMinutes(endStr);
+    const rawStart = timeToMinutes(startStr);
+    if ((endStr === '00:00' || endStr === '24:00') && rawStart >= 0 && rawEnd === 0) {
+        return 24 * 60;
+    }
+    return rawEnd;
+};
+
 // Helper: Convert minutes from midnight to "HH:MM"
 const minutesToTime = (minutes) => {
+    if (minutes >= 24 * 60) return '00:00';
     const clamped = Math.max(0, Math.min(24 * 60 - 1, minutes));
     const h = Math.floor(clamped / 60);
     const m = clamped % 60;
@@ -131,14 +143,23 @@ export default function WorkshopSettingsModal({ isOpen, onClose, onSaved }) {
     ]);
 
     const [isSaving, setIsSaving] = useState(false);
+    const wasOpenRef = useRef(false);
 
-    // Sync from settings on modal open
+    // Sync from settings only when modal transitions closed -> open so background refreshes never discard unsaved edits
     useEffect(() => {
-        if (isOpen && settings) {
-            setTaxPercentage(settings.tax_percentage !== undefined ? settings.tax_percentage : 5.0);
+        if (isOpen && !wasOpenRef.current && settings) {
+            setTaxPercentage(
+                settings.tax_percentage !== undefined && settings.tax_percentage !== null
+                    ? settings.tax_percentage
+                    : 5.0
+            );
             setCurrencyCode(settings.currency_code || 'USD');
             setCurrencySymbol(settings.currency_symbol || '$');
-            setCurrencyDecimals(settings.currency_decimals !== undefined ? settings.currency_decimals : 2);
+            setCurrencyDecimals(
+                settings.currency_decimals !== undefined && settings.currency_decimals !== null
+                    ? settings.currency_decimals
+                    : 2
+            );
             setValuationMethod(settings.valuation_method || 'fifo');
             setRecalculatePending(true);
 
@@ -147,18 +168,26 @@ export default function WorkshopSettingsModal({ isOpen, onClose, onSaved }) {
                     setOperatingDays(settings.working_hours.operating_days);
                 }
                 if (Array.isArray(settings.working_hours.shifts) && settings.working_hours.shifts.length > 0) {
-                    setShifts(settings.working_hours.shifts);
+                    setShifts(
+                        settings.working_hours.shifts.map((s, idx) => ({
+                            ...s,
+                            id: s.id || `shift-${idx + 1}`,
+                        }))
+                    );
                 }
                 if (settings.working_hours.slot_duration_minutes) {
                     setSlotDuration(parseInt(settings.working_hours.slot_duration_minutes, 10) || 60);
                 }
             }
         }
+        wasOpenRef.current = isOpen;
     }, [isOpen, settings]);
 
-    // Computed Breaks & Validations
+    // Computed Breaks & Validations (aligned by sorted shift ID so unsorted shift edits match accurately)
     const { breaks, overlaps, totalWorkMinutes, totalBreakMinutes } = useMemo(() => {
-        const sorted = [...shifts].sort((a, b) => (a.start || '').localeCompare(b.start || ''));
+        const sorted = [...shifts]
+            .map((s, idx) => ({ ...s, _resolvedId: s.id || `shift-idx-${idx}` }))
+            .sort((a, b) => timeToMinutes(a.start) - timeToMinutes(b.start));
         const calculatedBreaks = [];
         const detectedOverlaps = [];
         let workMins = 0;
@@ -166,7 +195,7 @@ export default function WorkshopSettingsModal({ isOpen, onClose, onSaved }) {
         for (let i = 0; i < sorted.length; i++) {
             const cur = sorted[i];
             const startMin = timeToMinutes(cur.start);
-            const endMin = timeToMinutes(cur.end);
+            const endMin = resolveShiftEndMinutes(cur.end, cur.start);
 
             if (endMin > startMin) {
                 workMins += (endMin - startMin);
@@ -179,6 +208,7 @@ export default function WorkshopSettingsModal({ isOpen, onClose, onSaved }) {
                 if (endMin < nextStartMin) {
                     calculatedBreaks.push({
                         afterIndex: i,
+                        afterShiftId: cur._resolvedId,
                         start: cur.end,
                         end: next.start,
                         durationMinutes: nextStartMin - endMin,
@@ -216,16 +246,28 @@ export default function WorkshopSettingsModal({ isOpen, onClose, onSaved }) {
     };
 
     const handleAddShift = () => {
+        const maxEndMin = shifts.reduce(
+            (max, s) => Math.max(max, resolveShiftEndMinutes(s.end, s.start)),
+            0
+        );
+
+        if (maxEndMin >= 23 * 60 + 30) {
+            showNotification('Shifts already reach the end of the day. Shorten an existing shift before adding another.', 'warning');
+            return;
+        }
+
         setShifts((prev) => {
-            const last = prev[prev.length - 1];
+            const latestEnd = prev.reduce(
+                (max, s) => Math.max(max, resolveShiftEndMinutes(s.end, s.start)),
+                0
+            );
             let nextStart = '16:00';
             let nextEnd = '20:00';
 
-            if (last && last.end) {
-                const lastEndMin = timeToMinutes(last.end);
-                // Smart default: add 1 hour break then 4 hours shift
-                const proposedStartMin = Math.min(21 * 60, lastEndMin + 60);
-                const proposedEndMin = Math.min(23 * 60 + 30, proposedStartMin + 240);
+            if (prev.length > 0 && latestEnd > 0) {
+                const gap = latestEnd + 60 <= 22 * 60 ? 60 : 30;
+                const proposedStartMin = Math.min(23 * 60, latestEnd + gap);
+                const proposedEndMin = Math.min(23 * 60 + 59, Math.max(proposedStartMin + 30, proposedStartMin + 240));
                 nextStart = minutesToTime(proposedStartMin);
                 nextEnd = minutesToTime(proposedEndMin);
             }
@@ -281,7 +323,8 @@ export default function WorkshopSettingsModal({ isOpen, onClose, onSaved }) {
 
     // Live preview formatted sample for currency
     const sampleAmount = 250;
-    const sampleDecimals = parseInt(currencyDecimals, 10) || 2;
+    const parsedDecimals = parseInt(currencyDecimals, 10);
+    const sampleDecimals = Number.isInteger(parsedDecimals) ? Math.max(0, Math.min(4, parsedDecimals)) : 2;
     const formattedSample = sampleAmount.toLocaleString('en-US', {
         minimumFractionDigits: sampleDecimals,
         maximumFractionDigits: sampleDecimals,
@@ -317,7 +360,7 @@ export default function WorkshopSettingsModal({ isOpen, onClose, onSaved }) {
                 setActiveTab('hours');
                 return;
             }
-            if (s.start >= s.end) {
+            if (timeToMinutes(s.start) >= resolveShiftEndMinutes(s.end, s.start)) {
                 showNotification(`Shift ${i + 1} (${s.label || 'Shift'}) end time must be after start time.`, 'error');
                 setActiveTab('hours');
                 return;
@@ -352,13 +395,13 @@ export default function WorkshopSettingsModal({ isOpen, onClose, onSaved }) {
 
         try {
             setIsSaving(true);
-            const sortedShifts = [...shifts].sort((a, b) => a.start.localeCompare(b.start));
+            const sortedShifts = [...shifts].sort((a, b) => timeToMinutes(a.start) - timeToMinutes(b.start));
 
             const payload = {
                 tax_percentage: parsedTax,
                 currency_code: currencyCode.trim().toUpperCase(),
                 currency_symbol: currencySymbol.trim() || currencyCode.trim().toUpperCase(),
-                currency_decimals: parseInt(currencyDecimals, 10) || 2,
+                currency_decimals: sampleDecimals,
                 valuation_method: valuationMethod,
                 recalculate_pending: recalculatePending,
                 working_hours: {
@@ -555,11 +598,12 @@ export default function WorkshopSettingsModal({ isOpen, onClose, onSaved }) {
                                 <div className="shifts-list-container">
                                     {shifts.map((shift, idx) => {
                                         const startMin = timeToMinutes(shift.start);
-                                        const endMin = timeToMinutes(shift.end);
+                                        const endMin = resolveShiftEndMinutes(shift.end, shift.start);
                                         const shiftDurationMins = Math.max(0, endMin - startMin);
 
-                                        // Break after this shift if not the last one
-                                        const matchingBreak = breaks.find((b) => b.afterIndex === idx);
+                                        // Break aligned to this shift in chronological timeline order
+                                        const resolvedShiftId = shift.id || `shift-idx-${idx}`;
+                                        const matchingBreak = breaks.find((b) => b.afterShiftId === resolvedShiftId);
 
                                         return (
                                             <React.Fragment key={shift.id || idx}>

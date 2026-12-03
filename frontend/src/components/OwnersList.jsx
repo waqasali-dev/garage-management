@@ -49,11 +49,19 @@ export default function OwnersList() {
     const [unlinkedOwners, setUnlinkedOwners] = useState([]);
     const [showEmailDropdown, setShowEmailDropdown] = useState(false);
     const emailDropdownRef = useRef(null);
+    const notificationTimerRef = useRef(null);
 
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4500);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 4500);
     };
+
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
 
     const fetchOwners = async () => {
         setIsLoading(true);
@@ -113,6 +121,14 @@ export default function OwnersList() {
         setShowPassword(false);
         setIsModalOpen(true);
         fetchUnlinkedOwners();
+    };
+
+    const handleCloseModal = () => {
+        setIsModalOpen(false);
+        setFormData(INITIAL_OWNER_FORM);
+        setIsAlreadyCustomer(false);
+        setShowEmailDropdown(false);
+        setShowPassword(false);
     };
 
     const handleToggleAlreadyCustomer = (e) => {
@@ -206,7 +222,8 @@ export default function OwnersList() {
                 (owner.id || '').toLowerCase().includes(query) ||
                 (owner.phone || '').toLowerCase().includes(query) ||
                 (owner.email || '').toLowerCase().includes(query) ||
-                (owner.vehicle || '').toLowerCase().includes(query);
+                (owner.vehicle || '').toLowerCase().includes(query) ||
+                (owner.vin || '').toLowerCase().includes(query);
 
             if (!matchesSearch) return false;
 
@@ -273,6 +290,17 @@ export default function OwnersList() {
                     )}
 
                     <div className="content-container">
+                        {/* Mobile Search Bar */}
+                        <div className="mobile-search-bar">
+                            <SearchIcon className="search-icon" fontSize="small" />
+                            <input
+                                type="text"
+                                placeholder="Search by owner name, phone, VIN, or vehicle..."
+                                value={searchTerm}
+                                onChange={(e) => setSearchTerm(e.target.value)}
+                            />
+                        </div>
+
                         {/* Page Header */}
                         <div className="page-header">
                             <div>
@@ -396,7 +424,7 @@ export default function OwnersList() {
                                             <div className="vehicle-info-box">
                                                 {owner.vehicle && owner.vehicle !== 'No Vehicle Registered' ? (
                                                     <VehicleVisual
-                                                        vehicleType={owner.vehicleType}
+                                                        type={owner.vehicleType}
                                                         make={owner.vehicle}
                                                         size="xs"
                                                         showBadge={false}
@@ -437,7 +465,9 @@ export default function OwnersList() {
 
                                         <div className="owner-card-footer">
                                             <span className="portal-status font-mono">
-                                                {owner.has_user_account ? '🔑 Portal Active' : '⚪ No Portal Account'}
+                                                {(owner.has_user_account ?? Boolean(owner.user_id))
+                                                    ? '🔑 Portal Active'
+                                                    : '⚪ No Portal Account'}
                                             </span>
                                             <span className="view-detail-link">
                                                 <span>View Client Profile</span>
@@ -466,7 +496,7 @@ export default function OwnersList() {
                                     </p>
                                 </div>
                             </div>
-                            <button type="button" className="modal-close-btn" onClick={() => setIsModalOpen(false)}>
+                            <button type="button" className="modal-close-btn" onClick={handleCloseModal}>
                                 <CloseIcon />
                             </button>
                         </div>

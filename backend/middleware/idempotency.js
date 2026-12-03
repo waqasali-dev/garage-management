@@ -13,28 +13,28 @@ import { extractToken } from "./cookies.js";
  * while strictly isolating user sessions to prevent IP cross-talk behind NAT/proxies (SEC-2.3).
  */
 export const idempotencyMiddleware = async (req, res, next) => {
-    // Only intercept state-mutating HTTP methods
+    // Only intercept state-mutating HTTP methods; never cache/replay auth endpoints (preserves Set-Cookie/Clear-Cookie)
     if (["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+        return next();
+    }
+    if ((req.originalUrl || "").startsWith("/api/auth/")) {
         return next();
     }
 
     const clientKey = req.headers["x-idempotency-key"];
     const token = extractToken(req);
-    const ip = req.ip || req.headers["x-forwarded-for"] || "client";
+    const ip = req.ip || req.socket?.remoteAddress || "client";
 
     // Bind identity to prevent cross-talk behind shared NAT / proxies (SEC-2.3)
-    let userIdentifier = "anon";
-    if (token) {
-        userIdentifier = `user:${crypto.createHash("sha256").update(token).digest("hex").slice(0, 16)}`;
-    } else {
-        userIdentifier = `ip:${ip}`;
-    }
+    const userIdentifier = token
+        ? `user:${crypto.createHash("sha256").update(token).digest("hex").slice(0, 16)}`
+        : `ip:${ip}`;
 
     let signature;
     let shouldCacheReplay = false;
 
     if (clientKey) {
-        // Explicit client key: always eligible for replay caching, scoped to user identity
+        // Explicit client key: eligible for replay caching scoped to user identity
         signature = `key:${userIdentifier}:${clientKey}`;
         shouldCacheReplay = true;
     } else {
@@ -49,8 +49,8 @@ export const idempotencyMiddleware = async (req, res, next) => {
             .digest("hex");
 
         signature = `hash:${userIdentifier}:${bodyHash}`;
-        // Only cache automated replay for authenticated users; never cache replay for unauthenticated requests without an explicit key
-        shouldCacheReplay = Boolean(token);
+        // Without an explicit X-Idempotency-Key, guard concurrent in-flight duplicates only (allow intentional sequential repeats)
+        shouldCacheReplay = false;
     }
 
     const lockKey = `garage:lock:idempotency:${signature}`;
@@ -77,17 +77,23 @@ export const idempotencyMiddleware = async (req, res, next) => {
             });
         }
 
-        // Step 3: Wrap response methods to record result and safely release lock
+        // Step 3: Save idempotency record before releasing lock; ensure aborted/error responses release lock
         const originalJson = res.json.bind(res);
         const originalSend = res.send.bind(res);
 
         let isCompleted = false;
+        let lockReleased = false;
+        const releaseSafe = async () => {
+            if (lockReleased) return;
+            lockReleased = true;
+            await releaseLock(lockKey);
+        };
+
         const finalize = async (body, isJson = true) => {
             if (isCompleted) return;
             isCompleted = true;
 
             try {
-                // If operation succeeded (2xx) and replay caching is permitted, cache result
                 if (shouldCacheReplay && res.statusCode >= 200 && res.statusCode < 400) {
                     let parsedBody = body;
                     if (typeof body === "string" && isJson) {
@@ -100,18 +106,23 @@ export const idempotencyMiddleware = async (req, res, next) => {
             } catch (err) {
                 console.warn("[IDEMPOTENCY] Cache error:", err.message);
             } finally {
-                // Always release active concurrency lock
-                await releaseLock(lockKey);
+                await releaseSafe();
             }
         };
 
+        res.once("close", () => {
+            if (!isCompleted) {
+                releaseSafe().catch(() => {});
+            }
+        });
+
         res.json = function (body) {
-            finalize(body, true);
+            Promise.resolve(finalize(body, true)).catch(() => {});
             return originalJson(body);
         };
 
         res.send = function (body) {
-            finalize(body, false);
+            Promise.resolve(finalize(body, false)).catch(() => {});
             return originalSend(body);
         };
 

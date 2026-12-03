@@ -1,8 +1,7 @@
 import pg from 'pg';
-import fs from 'fs';
-import path from 'path';
 import bcrypt from 'bcrypt';
 import dotenv from 'dotenv';
+import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -33,12 +32,6 @@ async function runMigration() {
     console.log("⚡ Connected to Neon PostgreSQL cloud instance...");
 
     try {
-        // Read schema from backend/schema/schema.sql (or fallback to database.db)
-        const primarySchemaPath = path.join(__dirname, 'schema/schema.sql');
-        const fallbackSchemaPath = path.join(__dirname, '../frontend/database.db');
-        const schemaPath = fs.existsSync(primarySchemaPath) ? primarySchemaPath : fallbackSchemaPath;
-        const sql = fs.readFileSync(schemaPath, 'utf8');
-
         console.log("📦 Creating Tables, Types, Functions, Sequences, and Indexes on Neon...");
 
         // 1. Extensions & Types (Execute with safe DO blocks so existing types don't fail)
@@ -46,7 +39,8 @@ async function runMigration() {
 
         const typeQueries = [
             `DO $$ BEGIN CREATE TYPE user_role_enum AS ENUM ('admin', 'staff', 'car_owner'); EXCEPTION WHEN duplicate_object THEN null; END $$;`,
-            `DO $$ BEGIN CREATE TYPE work_order_status AS ENUM ('received', 'diagnosed', 'approved', 'in_progress', 'quality_check', 'ready', 'completed', 'cancelled'); EXCEPTION WHEN duplicate_object THEN null; END $$;`,
+            `DO $$ BEGIN CREATE TYPE work_order_status AS ENUM ('received', 'scheduled', 'diagnosed', 'approved', 'in_progress', 'quality_check', 'ready', 'completed', 'cancelled'); EXCEPTION WHEN duplicate_object THEN null; END $$;`,
+            `ALTER TYPE work_order_status ADD VALUE IF NOT EXISTS 'scheduled' AFTER 'received';`,
             `DO $$ BEGIN CREATE TYPE item_type_enum AS ENUM ('part', 'labor'); EXCEPTION WHEN duplicate_object THEN null; END $$;`,
             `DO $$ BEGIN CREATE TYPE invoice_status AS ENUM ('pending', 'paid', 'overdue', 'cancelled'); EXCEPTION WHEN duplicate_object THEN null; END $$;`,
             `DO $$ BEGIN CREATE TYPE media_type_enum AS ENUM ('vehicle_condition', 'part_damage', 'receipt', 'other'); EXCEPTION WHEN duplicate_object THEN null; END $$;`,
@@ -169,7 +163,8 @@ async function runMigration() {
                 reorder_threshold INT NOT NULL DEFAULT 5,
                 unit_cost NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
                 selling_price NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
-                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
 
             CREATE TABLE IF NOT EXISTS work_order_data (
@@ -184,6 +179,7 @@ async function runMigration() {
                 initial_observations TEXT,
                 estimated_cost NUMERIC(10, 2) DEFAULT 0.00,
                 total_cost NUMERIC(10, 2) DEFAULT 0.00,
+                booked_by VARCHAR(30) DEFAULT 'admin',
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
                 CONSTRAINT chk_work_order_id_format CHECK (work_order_id ~ '^WO-\\d{4}-\\d{4}$')
@@ -213,9 +209,11 @@ async function runMigration() {
                 work_order_id VARCHAR(30) UNIQUE NOT NULL REFERENCES work_order_data(work_order_id) ON DELETE RESTRICT,
                 owner_id VARCHAR(30) NOT NULL REFERENCES car_owners(owner_id) ON DELETE RESTRICT,
                 subtotal NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+                tax_percentage NUMERIC(5, 2) NOT NULL DEFAULT 5.00,
                 tax_amount NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
                 total_amount NUMERIC(10, 2) GENERATED ALWAYS AS (subtotal + tax_amount) STORED,
                 status invoice_status NOT NULL DEFAULT 'pending',
+                customer_vat VARCHAR(50),
                 date_issued DATE NOT NULL DEFAULT CURRENT_DATE,
                 date_due DATE,
                 date_paid DATE,

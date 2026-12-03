@@ -9,12 +9,20 @@ RETURNS TRIGGER AS $$
 DECLARE
     target_wo_id VARCHAR(30);
     new_subtotal NUMERIC(10, 2);
+    dec_places INT;
 BEGIN
     IF (TG_OP = 'DELETE') THEN
         target_wo_id := OLD.work_order_id;
     ELSE
         target_wo_id := NEW.work_order_id;
     END IF;
+
+    -- Read active currency decimal precision from workshop settings
+    SELECT COALESCE(currency_decimals, 2)
+    INTO dec_places
+    FROM workshop_settings
+    WHERE id = 1;
+    dec_places := COALESCE(dec_places, 2);
 
     -- Calculate current sum of line items for the work order
     SELECT COALESCE(SUM(total_price), 0.00)
@@ -28,10 +36,10 @@ BEGIN
         updated_at = CURRENT_TIMESTAMP
     WHERE work_order_id = target_wo_id;
 
-    -- Update pending invoice subtotal and tax_amount if linked invoice exists
+    -- Update pending invoice subtotal and tax_amount using active currency precision
     UPDATE invoice_data
     SET subtotal = new_subtotal,
-        tax_amount = ROUND(new_subtotal * (tax_percentage / 100.0), 2)
+        tax_amount = ROUND(new_subtotal * (tax_percentage / 100.0), dec_places)
     WHERE work_order_id = target_wo_id
       AND status = 'pending';
 

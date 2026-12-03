@@ -14,14 +14,8 @@ import ConstructionIcon from '@mui/icons-material/Construction';
 import './StaffSchedules.css';
 import VehicleVisual from '../components/VehicleVisual';
 import { API_BASE_URL } from '../config/api';
+import { useNotification } from '../context/NotificationContext';
 // Local API URL fallback: 'http://localhost:5000/api'
-
-const BAYS = [
-    { id: 'B1', name: 'Bay 1', label: 'Heavy Repair & Engine', loadPercent: '80%', loadType: 'high' },
-    { id: 'B2', name: 'Bay 2', label: 'Diagnostics & Elect.', loadPercent: '50%', loadType: 'optimal' },
-    { id: 'B3', name: 'Lift 3', label: 'Express Lube & Tires', loadPercent: '25%', loadType: 'light' },
-    { id: 'B4', name: 'Lift 4', label: 'Brakes & Suspension', loadPercent: '60%', loadType: 'optimal' },
-];
 
 // Helper to format local date YYYY-MM-DD
 const getLocalDateString = (d) => {
@@ -59,6 +53,7 @@ const getWeekDays = (baseDate) => {
 
 export default function StaffSchedules() {
     const navigate = useNavigate();
+    const { showNotification } = useNotification();
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
     const [currentDate, setCurrentDate] = useState(new Date());
     const weekDays = getWeekDays(currentDate);
@@ -69,24 +64,29 @@ export default function StaffSchedules() {
 
     const [scheduledTasks, setScheduledTasks] = useState([]);
     const [staffList, setStaffList] = useState([]);
+    const [baysList, setBaysList] = useState([]);
     const [selectedStaffId, setSelectedStaffId] = useState('all');
     const [isLoading, setIsLoading] = useState(true);
+    const [loadError, setLoadError] = useState('');
 
     const fetchSchedules = async () => {
         setIsLoading(true);
+        setLoadError('');
         try {
-            const [schedRes, staffRes] = await Promise.all([
+            const [schedRes, staffRes, baysRes] = await Promise.all([
                 fetch(`${API_BASE_URL}/schedules`),
                 fetch(`${API_BASE_URL}/staff/list`),
+                fetch(`${API_BASE_URL}/bays`),
             ]);
 
-            if (schedRes.ok) {
-                const sJson = await schedRes.json();
-                if (sJson.success && Array.isArray(sJson.data)) {
-                    setScheduledTasks(
-                        sJson.data.filter((t) => t.status !== 'cancelled' && t.status !== 'completed')
-                    );
-                }
+            if (!schedRes.ok) {
+                throw new Error(`Failed to fetch schedules (HTTP ${schedRes.status})`);
+            }
+            const sJson = await schedRes.json();
+            if (sJson.success && Array.isArray(sJson.data)) {
+                setScheduledTasks(
+                    sJson.data.filter((t) => t.status !== 'cancelled' && t.status !== 'completed')
+                );
             }
 
             if (staffRes.ok) {
@@ -95,8 +95,33 @@ export default function StaffSchedules() {
                     setStaffList(stJson.data);
                 }
             }
+
+            if (baysRes.ok) {
+                const bJson = await baysRes.json();
+                if (bJson.success && Array.isArray(bJson.data)) {
+                    setBaysList(
+                        bJson.data
+                            .filter((b) => b.is_active !== false)
+                            .map((b) => ({
+                                id: b.bay_id,
+                                name: b.bay_id,
+                                label: b.bay_name || b.bay_type || 'Service Bay',
+                                loadPercent: b.loadPercent || '0%',
+                                loadType:
+                                    b.loadType === 'error'
+                                        ? 'high'
+                                        : b.loadType === 'pending'
+                                          ? 'optimal'
+                                          : 'light',
+                            }))
+                    );
+                }
+            }
         } catch (err) {
             console.error('Error loading schedules:', err);
+            const msg = err.message || 'Unable to load workshop schedules';
+            setLoadError(msg);
+            showNotification(`Schedule sync error: ${msg}`, 'error');
         } finally {
             setIsLoading(false);
         }
@@ -104,6 +129,7 @@ export default function StaffSchedules() {
 
     useEffect(() => {
         fetchSchedules();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     // Filter tasks for the selected date and staff
@@ -115,9 +141,13 @@ export default function StaffSchedules() {
         return matchesDate && matchesStaff;
     });
 
-    // Compute task counts per date in current week
+    // Compute task counts per date in current week respecting active staff filter
     const getTaskCountForDate = (dateStr) => {
-        return scheduledTasks.filter((t) => t.scheduled_date === dateStr).length;
+        return scheduledTasks.filter(
+            (t) =>
+                t.scheduled_date === dateStr &&
+                (selectedStaffId === 'all' || String(t.assigned_staff_id) === String(selectedStaffId))
+        ).length;
     };
 
     const handlePrevWeek = () => {
@@ -277,6 +307,13 @@ export default function StaffSchedules() {
                                             icon="calendar_month"
                                             badge="Bay Bookings"
                                         />
+                                    ) : loadError ? (
+                                        <div className="empty-sched-state">
+                                            <p style={{ color: '#f87171', fontWeight: 700 }}>{loadError}</p>
+                                            <button type="button" className="nav-arrow-btn" onClick={fetchSchedules}>
+                                                Retry Loading Schedules
+                                            </button>
+                                        </div>
                                     ) : dayTasks.length === 0 ? (
                                         <div className="empty-sched-state">
                                             <CalendarMonthIcon style={{ fontSize: '48px', color: 'var(--text-muted)' }} />
@@ -311,7 +348,7 @@ export default function StaffSchedules() {
                                                 {(task.make || task.license_plate || task.work_order_id) && (
                                                     <div className="task-vehicle-box" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                                                         <VehicleVisual
-                                                            vehicleType={task.vehicle_type}
+                                                            type={task.vehicle_type}
                                                             make={task.make}
                                                             model={task.model}
                                                             size="xs"
@@ -369,17 +406,23 @@ export default function StaffSchedules() {
                                     </div>
 
                                     <div className="bay-util-list">
-                                        {BAYS.map((bay) => (
-                                            <div key={bay.id} className="bay-util-row">
-                                                <div>
-                                                    <div className="bay-name-title">{bay.name}</div>
-                                                    <div className="bay-sub">{bay.label}</div>
-                                                </div>
-                                                <span className={`bay-load-badge load-${bay.loadType}`}>
-                                                    {bay.loadPercent}
-                                                </span>
+                                        {baysList.length === 0 ? (
+                                            <div style={{ fontSize: '12px', color: 'var(--text-muted)', padding: '12px 0' }}>
+                                                No active bays available.
                                             </div>
-                                        ))}
+                                        ) : (
+                                            baysList.map((bay) => (
+                                                <div key={bay.id} className="bay-util-row">
+                                                    <div>
+                                                        <div className="bay-name-title">{bay.name}</div>
+                                                        <div className="bay-sub">{bay.label}</div>
+                                                    </div>
+                                                    <span className={`bay-load-badge load-${bay.loadType}`}>
+                                                        {bay.loadPercent}
+                                                    </span>
+                                                </div>
+                                            ))
+                                        )}
                                     </div>
                                 </div>
                             </div>

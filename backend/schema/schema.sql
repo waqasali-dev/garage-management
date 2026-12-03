@@ -155,7 +155,37 @@ CREATE TABLE IF NOT EXISTS inventory_data (
     reorder_threshold INT NOT NULL DEFAULT 5,
     unit_cost NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
     selling_price NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Multi-Batch Inventory Lots & Price Audit Trail
+CREATE TABLE IF NOT EXISTS inventory_batches (
+    batch_id SERIAL PRIMARY KEY,
+    part_id INT NOT NULL REFERENCES inventory_data(part_id) ON DELETE CASCADE,
+    batch_number VARCHAR(50) NOT NULL,
+    quantity_received INT NOT NULL CHECK (quantity_received >= 0),
+    quantity_remaining INT NOT NULL CHECK (quantity_remaining >= 0),
+    unit_cost NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    selling_price NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    received_date TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    notes TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS inventory_price_history (
+    history_id SERIAL PRIMARY KEY,
+    part_id INT NOT NULL REFERENCES inventory_data(part_id) ON DELETE CASCADE,
+    batch_id INT REFERENCES inventory_batches(batch_id) ON DELETE SET NULL,
+    change_type VARCHAR(30) NOT NULL DEFAULT 'RESTOCK',
+    old_unit_cost NUMERIC(10, 2),
+    new_unit_cost NUMERIC(10, 2) NOT NULL,
+    old_selling_price NUMERIC(10, 2),
+    new_selling_price NUMERIC(10, 2) NOT NULL,
+    quantity_changed INT DEFAULT 0,
+    notes TEXT,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- ============================================================================
@@ -200,6 +230,17 @@ CREATE TABLE IF NOT EXISTS work_order_media (
     file_url TEXT NOT NULL,
     file_type media_type_enum DEFAULT 'vehicle_condition',
     uploaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Work Order Batch Allocations
+CREATE TABLE IF NOT EXISTS work_order_item_allocations (
+    allocation_id SERIAL PRIMARY KEY,
+    item_id INT NOT NULL REFERENCES work_order_items(item_id) ON DELETE CASCADE,
+    batch_id INT NOT NULL REFERENCES inventory_batches(batch_id) ON DELETE CASCADE,
+    quantity INT NOT NULL CHECK (quantity > 0),
+    unit_cost NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    unit_price NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- Invoices
@@ -323,6 +364,7 @@ CREATE TABLE IF NOT EXISTS workshop_settings (
     currency_symbol VARCHAR(10) NOT NULL DEFAULT '$',
     currency_decimals INT NOT NULL DEFAULT 2,
     workshop_name VARCHAR(100) DEFAULT 'Precision Garage',
+    valuation_method VARCHAR(20) NOT NULL DEFAULT 'fifo' CHECK (valuation_method IN ('fifo', 'lifo', 'normal')),
     working_hours JSONB DEFAULT '{
         "operating_days": [1, 2, 3, 4, 5, 6],
         "slot_duration_minutes": 60,
@@ -349,6 +391,9 @@ CREATE INDEX IF NOT EXISTS idx_tasks_date ON scheduled_tasks(scheduled_date);
 CREATE INDEX IF NOT EXISTS idx_tasks_staff ON scheduled_tasks(assigned_staff_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON scheduled_tasks(status);
 CREATE INDEX IF NOT EXISTS idx_inventory_reorder ON inventory_data(stock_quantity, reorder_threshold);
+CREATE INDEX IF NOT EXISTS idx_inventory_batches_lookup ON inventory_batches(part_id, quantity_remaining, created_at);
+CREATE INDEX IF NOT EXISTS idx_inventory_price_history_lookup ON inventory_price_history(part_id, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_wo_allocations_lookup ON work_order_item_allocations(item_id, batch_id);
 CREATE INDEX IF NOT EXISTS idx_invoice_status ON invoice_data(status);
 CREATE INDEX IF NOT EXISTS idx_audit_json ON audit_logs USING GIN (payload_json);
 CREATE INDEX IF NOT EXISTS idx_appointments_date_bay ON appointments(appointment_date, bay_id);

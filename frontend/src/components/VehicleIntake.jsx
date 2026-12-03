@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import VehicleVisual from './VehicleVisual';
 import { VEHICLE_TYPES, resolveVehicleType } from '../utils/vehicleVisuals';
@@ -22,6 +23,7 @@ const INITIAL_FORM_STATE = {
 };
 
 export default function VehicleIntake() {
+    const navigate = useNavigate();
     const { formatCurrency } = useCurrency();
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
     const [formData, setFormData] = useState(INITIAL_FORM_STATE);
@@ -32,37 +34,73 @@ export default function VehicleIntake() {
     const [notification, setNotification] = useState(null);
     const [intakeSuccessData, setIntakeSuccessData] = useState(null);
 
+    const isMountedRef = useRef(true);
+    const ownerSourceRef = useRef(null); // 'search' | 'vin' | null
+    const ownerSearchAbortRef = useRef(null);
+    const vinLookupAbortRef = useRef(null);
+    const notificationTimerRef = useRef(null);
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            if (ownerSearchAbortRef.current) ownerSearchAbortRef.current.abort();
+            if (vinLookupAbortRef.current) vinLookupAbortRef.current.abort();
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
+
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 5000);
+        notificationTimerRef.current = setTimeout(() => {
+            if (isMountedRef.current) setNotification(null);
+        }, 5000);
     };
 
     // Live search for existing owners
     useEffect(() => {
         const query = formData.ownerSearch.trim();
+        if (ownerSearchAbortRef.current) {
+            ownerSearchAbortRef.current.abort();
+            ownerSearchAbortRef.current = null;
+        }
         if (query.length < 2) {
             setOwnerSearchResults([]);
+            setIsSearchingOwners(false);
             return;
         }
 
+        const controller = new AbortController();
+        ownerSearchAbortRef.current = controller;
+
         const timer = setTimeout(async () => {
-            setIsSearchingOwners(true);
+            if (isMountedRef.current) setIsSearchingOwners(true);
             try {
-                const res = await fetch(`${API_BASE_URL}/owners/search?query=${encodeURIComponent(query)}`);
-                if (res.ok) {
+                const res = await fetch(`${API_BASE_URL}/owners/search?query=${encodeURIComponent(query)}`, {
+                    signal: controller.signal,
+                });
+                if (res.ok && !controller.signal.aborted && isMountedRef.current) {
                     const data = await res.json();
-                    if (data.success) {
+                    if (data.success && !controller.signal.aborted && isMountedRef.current) {
                         setOwnerSearchResults(data.data);
                     }
                 }
             } catch (err) {
-                console.warn('Owner search error:', err.message);
+                if (err.name !== 'AbortError') {
+                    console.warn('Owner search error:', err.message);
+                }
             } finally {
-                setIsSearchingOwners(false);
+                if (isMountedRef.current && !controller.signal.aborted) {
+                    setIsSearchingOwners(false);
+                }
             }
         }, 250);
 
-        return () => clearTimeout(timer);
+        return () => {
+            clearTimeout(timer);
+            controller.abort();
+        };
     }, [formData.ownerSearch]);
 
     // Live auto-lookup for VIN as user types (debounced) or on blur/search
@@ -75,10 +113,20 @@ export default function VehicleIntake() {
             return;
         }
 
+        if (vinLookupAbortRef.current) {
+            vinLookupAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        vinLookupAbortRef.current = controller;
+
         try {
-            const res = await fetch(`${API_BASE_URL}/vehicles/vin/${encodeURIComponent(vin)}`);
-            if (res.ok) {
+            const res = await fetch(`${API_BASE_URL}/vehicles/vin/${encodeURIComponent(vin)}`, {
+                signal: controller.signal,
+            });
+            if (res.ok && !controller.signal.aborted && isMountedRef.current) {
                 const json = await res.json();
+                if (controller.signal.aborted || !isMountedRef.current) return;
+
                 if (json.found && json.data) {
                     const v = json.data;
                     const resolvedType = v.vehicle_type || resolveVehicleType('', v.make, v.model) || 'Sedan';
@@ -95,15 +143,28 @@ export default function VehicleIntake() {
                         email: v.owner_email || prev.email,
                     }));
                     if (v.owner_id) {
+                        ownerSourceRef.current = 'vin';
                         setSelectedOwnerId(v.owner_id);
                     }
                     showNotification(`Auto-filled details for existing vehicle ${v.year || ''} ${v.make || ''} ${v.model || ''} (${resolvedType})`, 'success');
-                } else if (isManual) {
-                    showNotification(`VIN "${vin}" is not in database. Enter new vehicle & owner details below.`, 'info');
+                } else {
+                    if (ownerSourceRef.current === 'vin') {
+                        ownerSourceRef.current = null;
+                        setSelectedOwnerId(null);
+                    }
+                    if (isManual) {
+                        showNotification(`VIN "${vin}" is not in database. Enter new vehicle & owner details below.`, 'info');
+                    }
                 }
             }
         } catch (err) {
-            console.warn('VIN lookup error:', err.message);
+            if (err.name !== 'AbortError') {
+                console.warn('VIN lookup error:', err.message);
+            }
+        } finally {
+            if (vinLookupAbortRef.current === controller) {
+                vinLookupAbortRef.current = null;
+            }
         }
     };
 
@@ -116,7 +177,13 @@ export default function VehicleIntake() {
             handleVinLookup(vin, false);
         }, 350);
 
-        return () => clearTimeout(timer);
+        return () => {
+            clearTimeout(timer);
+            if (vinLookupAbortRef.current) {
+                vinLookupAbortRef.current.abort();
+                vinLookupAbortRef.current = null;
+            }
+        };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [formData.vin]);
 
@@ -152,13 +219,18 @@ export default function VehicleIntake() {
             return next;
         });
 
-        // Reset selected owner if user modifies owner fields manually
-        if (name === 'fullName' || name === 'phone' || name === 'email') {
+        // Clear VIN-derived owner link if VIN is edited, or clear any owner link when owner fields are edited manually
+        if (name === 'vin' && ownerSourceRef.current === 'vin') {
+            ownerSourceRef.current = null;
+            setSelectedOwnerId(null);
+        } else if (name === 'fullName' || name === 'phone' || name === 'email') {
+            ownerSourceRef.current = null;
             setSelectedOwnerId(null);
         }
     };
 
     const handleSelectExistingOwner = (owner) => {
+        ownerSourceRef.current = 'search';
         setSelectedOwnerId(owner.owner_id);
         setFormData((prev) => ({
             ...prev,
@@ -172,6 +244,7 @@ export default function VehicleIntake() {
     };
 
     const handleClearSelectedOwner = () => {
+        ownerSourceRef.current = null;
         setSelectedOwnerId(null);
         setFormData((prev) => ({
             ...prev,
@@ -234,6 +307,11 @@ export default function VehicleIntake() {
     };
 
     const handleResetForm = () => {
+        if (vinLookupAbortRef.current) {
+            vinLookupAbortRef.current.abort();
+            vinLookupAbortRef.current = null;
+        }
+        ownerSourceRef.current = null;
         setFormData(INITIAL_FORM_STATE);
         setSelectedOwnerId(null);
         setIntakeSuccessData(null);
@@ -621,79 +699,99 @@ export default function VehicleIntake() {
             </div>
 
             {/* Modal: Intake Success Summary */}
-            {intakeSuccessData && (
-                <div className="intake-modal-overlay">
-                    <div className="intake-modal-content">
-                        <div className="success-icon-wrap">
-                            <span className="material-symbols-outlined success-check-icon">task_alt</span>
-                        </div>
-                        <h3 className="success-modal-title">Vehicle Intake Complete!</h3>
-                        <p className="success-modal-subtitle">
-                            New repair work order and customer intake records created:
-                        </p>
+            {intakeSuccessData && (() => {
+                const successVehicle = intakeSuccessData.vehicle || intakeSuccessData;
+                const successOwner = intakeSuccessData.owner || intakeSuccessData;
+                const resolvedType = successVehicle.vehicle_type || formData.vehicleType;
+                const displayMake = successVehicle.make || formData.make;
+                const displayModel = successVehicle.model || formData.model;
+                const displayYear = successVehicle.year || formData.year;
+                const displayVin = successVehicle.vin || formData.vin;
+                const displayVehicleId = successVehicle.vehicle_id || '';
+                const displayOwnerName = successOwner.full_name || intakeSuccessData.owner_name || formData.fullName;
+                const displayOwnerId = successOwner.owner_id || '';
+                const displayOwnerPhone = successOwner.phone_number || intakeSuccessData.owner_phone || formData.phone;
 
-                        <div style={{ display: 'flex', justifyContent: 'center', margin: '8px 0 16px' }}>
-                            <VehicleVisual
-                                size="md"
-                                type={intakeSuccessData.vehicle_type || formData.vehicleType}
-                                make={intakeSuccessData.make}
-                                model={intakeSuccessData.model}
-                                showBadge
-                            />
-                        </div>
+                return (
+                    <div className="intake-modal-overlay">
+                        <div className="intake-modal-content">
+                            <div className="success-icon-wrap">
+                                <span className="material-symbols-outlined success-check-icon">task_alt</span>
+                            </div>
+                            <h3 className="success-modal-title">Vehicle Intake Complete!</h3>
+                            <p className="success-modal-subtitle">
+                                New repair work order and customer intake records created:
+                            </p>
 
-                        <div className="success-details-grid">
-                            <div className="success-detail-box">
-                                <span className="detail-label">WORK ORDER ID</span>
-                                <span className="detail-value text-yellow font-mono">{intakeSuccessData.work_order_id}</span>
+                            <div style={{ display: 'flex', justifyContent: 'center', margin: '8px 0 16px' }}>
+                                <VehicleVisual
+                                    size="md"
+                                    type={resolvedType}
+                                    make={displayMake}
+                                    model={displayModel}
+                                    showBadge
+                                />
                             </div>
 
-                            <div className="success-detail-box">
-                                <span className="detail-label">STATUS</span>
-                                <span className="detail-value text-emerald font-mono">RECEIVED</span>
-                            </div>
+                            <div className="success-details-grid">
+                                <div className="success-detail-box">
+                                    <span className="detail-label">WORK ORDER ID</span>
+                                    <span className="detail-value text-yellow font-mono">{intakeSuccessData.work_order_id}</span>
+                                </div>
 
-                            <div className="success-detail-box">
-                                <span className="detail-label">VEHICLE</span>
-                                <span className="detail-value">{intakeSuccessData.year} {intakeSuccessData.make} {intakeSuccessData.model}</span>
-                                <span className="detail-sub font-mono">{intakeSuccessData.vehicle_id} • VIN: {intakeSuccessData.vin}</span>
-                            </div>
-
-                            <div className="success-detail-box">
-                                <span className="detail-label">OWNER</span>
-                                <span className="detail-value">{intakeSuccessData.owner_name}</span>
-                                <span className="detail-sub font-mono">{intakeSuccessData.owner_id} • {intakeSuccessData.owner_phone}</span>
-                            </div>
-
-                            {intakeSuccessData.initial_observations && (
-                                <div className="success-detail-box grid-full">
-                                    <span className="detail-label">INITIAL OBSERVATIONS</span>
-                                    <span className="detail-value" style={{ fontSize: '12px', fontWeight: 400 }}>
-                                        {intakeSuccessData.initial_observations}
+                                <div className="success-detail-box">
+                                    <span className="detail-label">STATUS</span>
+                                    <span className="detail-value text-emerald font-mono">
+                                        {(intakeSuccessData.status || 'received').toUpperCase()}
                                     </span>
                                 </div>
-                            )}
-                        </div>
 
-                        <div className="success-modal-actions">
-                            <button type="button" className="secondary-btn" onClick={handleResetForm}>
-                                Intake Another Vehicle
-                            </button>
-                            <button
-                                type="button"
-                                className="primary-btn"
-                                onClick={() => {
-                                    setIntakeSuccessData(null);
-                                    window.location.href = '/';
-                                }}
-                            >
-                                <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>dashboard</span>
-                                <span>Go to Dashboard</span>
-                            </button>
+                                <div className="success-detail-box">
+                                    <span className="detail-label">VEHICLE</span>
+                                    <span className="detail-value">{displayYear} {displayMake} {displayModel}</span>
+                                    <span className="detail-sub font-mono">
+                                        {displayVehicleId ? `${displayVehicleId} • ` : ''}VIN: {displayVin}
+                                    </span>
+                                </div>
+
+                                <div className="success-detail-box">
+                                    <span className="detail-label">OWNER</span>
+                                    <span className="detail-value">{displayOwnerName}</span>
+                                    <span className="detail-sub font-mono">
+                                        {displayOwnerId ? `${displayOwnerId} • ` : ''}{displayOwnerPhone}
+                                    </span>
+                                </div>
+
+                                {intakeSuccessData.initial_observations && (
+                                    <div className="success-detail-box grid-full">
+                                        <span className="detail-label">INITIAL OBSERVATIONS</span>
+                                        <span className="detail-value" style={{ fontSize: '12px', fontWeight: 400 }}>
+                                            {intakeSuccessData.initial_observations}
+                                        </span>
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="success-modal-actions">
+                                <button type="button" className="secondary-btn" onClick={handleResetForm}>
+                                    Intake Another Vehicle
+                                </button>
+                                <button
+                                    type="button"
+                                    className="primary-btn"
+                                    onClick={() => {
+                                        setIntakeSuccessData(null);
+                                        navigate('/');
+                                    }}
+                                >
+                                    <span className="material-symbols-outlined" style={{ fontSize: '16px' }}>dashboard</span>
+                                    <span>Go to Dashboard</span>
+                                </button>
+                            </div>
                         </div>
                     </div>
-                </div>
-            )}
+                );
+            })()}
         </div>
     );
 }

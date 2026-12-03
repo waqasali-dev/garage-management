@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Sidebar from './Sidebar';
 import StyledLoading from './StyledLoading';
 import SearchIcon from '@mui/icons-material/Search';
@@ -21,8 +21,10 @@ import HomeIcon from '@mui/icons-material/Home';
 import AttachMoneyIcon from '@mui/icons-material/AttachMoney';
 import StarIcon from '@mui/icons-material/Star';
 import './css/UserManagement.css';
+import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 import { API_BASE_URL } from '../config/api';
+import { STAFF_ROLE_OPTIONS } from '../constants/staffRoles';
 // Local API URL fallback: 'http://localhost:5000/api'
 
 const INITIAL_FORM_STATE = {
@@ -45,6 +47,7 @@ const INITIAL_FORM_STATE = {
 };
 
 export default function UserManagement() {
+    const { user: currentUser } = useAuth();
     const { currency } = useCurrency();
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
     const [users, setUsers] = useState([]);
@@ -61,11 +64,30 @@ export default function UserManagement() {
     const [isAlreadyCustomer, setIsAlreadyCustomer] = useState(false);
     const [unlinkedOwners, setUnlinkedOwners] = useState([]);
     const [showEmailDropdown, setShowEmailDropdown] = useState(false);
+    const emailDropdownRef = useRef(null);
+    const notificationTimerRef = useRef(null);
 
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4500);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 4500);
     };
+
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
+
+    useEffect(() => {
+        const handleClickOutside = (e) => {
+            if (emailDropdownRef.current && !emailDropdownRef.current.contains(e.target)) {
+                setShowEmailDropdown(false);
+            }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => document.removeEventListener('mousedown', handleClickOutside);
+    }, []);
 
     // Load users live from backend API (PostgreSQL database)
     const loadDatabaseData = async () => {
@@ -121,8 +143,10 @@ export default function UserManagement() {
 
     const handleCloseModal = () => {
         setIsModalOpen(false);
+        setFormData(INITIAL_FORM_STATE);
         setIsAlreadyCustomer(false);
         setShowEmailDropdown(false);
+        setShowPassword(false);
     };
 
     const handleToggleAlreadyCustomer = (e) => {
@@ -226,6 +250,10 @@ export default function UserManagement() {
     };
 
     const handleToggleStatus = async (userId, currentStatus, userEmail) => {
+        if (currentUser?.user_id && String(currentUser.user_id) === String(userId)) {
+            showNotification('You cannot suspend or alter your own active session account.', 'error');
+            return;
+        }
         const nextStatus = !currentStatus;
         try {
             const response = await fetch(`${API_BASE_URL}/users/${userId}/status`, {
@@ -250,6 +278,10 @@ export default function UserManagement() {
     };
 
     const handleDeleteUser = async (userId, userEmail) => {
+        if (currentUser?.user_id && String(currentUser.user_id) === String(userId)) {
+            showNotification('You cannot disable or delete your own active session account.', 'error');
+            return;
+        }
         if (!window.confirm(`Are you sure you want to disable account "${userEmail}"? It will be moved to Disabled Accounts.`)) {
             return;
         }
@@ -585,25 +617,46 @@ export default function UserManagement() {
                                                 </td>
                                                 <td>
                                                     <div className="actions-cell">
-                                                        <button
-                                                            className={`action-icon-btn ${user.is_active ? 'btn-warn' : 'btn-activate'}`}
-                                                            title={user.is_active ? 'Suspend Account' : 'Activate Account'}
-                                                            onClick={() => handleToggleStatus(user.user_id, user.is_active, user.email)}
-                                                        >
-                                                            {user.is_active ? (
-                                                                <BlockIcon fontSize="small" />
-                                                            ) : (
-                                                                <CheckCircleIcon fontSize="small" />
-                                                            )}
-                                                        </button>
+                                                        {(() => {
+                                                            const isSelf =
+                                                                currentUser?.user_id &&
+                                                                String(currentUser.user_id) === String(user.user_id);
+                                                            return (
+                                                                <>
+                                                                    <button
+                                                                        className={`action-icon-btn ${user.is_active ? 'btn-warn' : 'btn-activate'}`}
+                                                                        title={
+                                                                            isSelf
+                                                                                ? 'Active current session cannot be suspended'
+                                                                                : user.is_active
+                                                                                ? 'Suspend Account'
+                                                                                : 'Activate Account'
+                                                                        }
+                                                                        disabled={Boolean(isSelf)}
+                                                                        onClick={() => handleToggleStatus(user.user_id, user.is_active, user.email)}
+                                                                    >
+                                                                        {user.is_active ? (
+                                                                            <BlockIcon fontSize="small" />
+                                                                        ) : (
+                                                                            <CheckCircleIcon fontSize="small" />
+                                                                        )}
+                                                                    </button>
 
-                                                        <button
-                                                            className="action-icon-btn btn-danger"
-                                                            title="Revoke & Delete Account"
-                                                            onClick={() => handleDeleteUser(user.user_id, user.email)}
-                                                        >
-                                                            <DeleteIcon fontSize="small" />
-                                                        </button>
+                                                                    <button
+                                                                        className="action-icon-btn btn-danger"
+                                                                        title={
+                                                                            isSelf
+                                                                                ? 'Active current session cannot be deleted'
+                                                                                : 'Revoke & Delete Account'
+                                                                        }
+                                                                        disabled={Boolean(isSelf)}
+                                                                        onClick={() => handleDeleteUser(user.user_id, user.email)}
+                                                                    >
+                                                                        <DeleteIcon fontSize="small" />
+                                                                    </button>
+                                                                </>
+                                                            );
+                                                        })()}
                                                     </div>
                                                 </td>
                                             </tr>
@@ -745,12 +798,11 @@ export default function UserManagement() {
                                                 required
                                                 className="form-input"
                                             >
-                                                <option value="Lead Technician">Lead Technician</option>
-                                                <option value="Diagnostics Tech">Diagnostics Tech</option>
-                                                <option value="Service Advisor">Service Advisor</option>
-                                                <option value="Master Mechanic">Master Mechanic</option>
-                                                <option value="Junior Mechanic">Junior Mechanic</option>
-                                                <option value="Shop Manager">Shop Manager</option>
+                                                {STAFF_ROLE_OPTIONS.map((r) => (
+                                                    <option key={r} value={r}>
+                                                        {r}
+                                                    </option>
+                                                ))}
                                             </select>
                                         </div>
 
@@ -897,7 +949,7 @@ export default function UserManagement() {
                                         )}
 
                                         {/* Email Address & Customer Dropdown placed at the TOP */}
-                                        <div className="form-group grid-full" style={{ position: 'relative' }}>
+                                        <div className="form-group grid-full" ref={emailDropdownRef} style={{ position: 'relative' }}>
                                             <label className="form-label" htmlFor="email">
                                                 <span className="material-symbols-outlined label-icon">mail</span>
                                                 Customer Login Email *

@@ -49,10 +49,46 @@ export const sumMonetary = (amounts, decimals = 2) => {
     return fromCents(totalCents, decimals);
 };
 
+/**
+ * Load global workshop tax and currency formatting settings with safe zero-preserving defaults.
+ */
+export const getWorkshopFinancialSettings = async (db) => {
+    const defaults = {
+        tax_percentage: 5.0,
+        currency_code: "USD",
+        currency_symbol: "$",
+        currency_decimals: 2,
+    };
+    try {
+        const res = await db.query(
+            "SELECT tax_percentage::float AS tax_percentage, currency_code, currency_symbol, currency_decimals FROM workshop_settings WHERE id = 1;"
+        );
+        if (res.rows.length === 0) return defaults;
+        const row = res.rows[0];
+        const parsedTax = Number(row.tax_percentage);
+        const parsedDecimals = Number(row.currency_decimals);
+        return {
+            tax_percentage:
+                row.tax_percentage !== null && row.tax_percentage !== undefined && Number.isFinite(parsedTax)
+                    ? parsedTax
+                    : defaults.tax_percentage,
+            currency_code: row.currency_code || defaults.currency_code,
+            currency_symbol: row.currency_symbol || row.currency_code || defaults.currency_symbol,
+            currency_decimals:
+                row.currency_decimals !== null && row.currency_decimals !== undefined && Number.isInteger(parsedDecimals)
+                    ? Math.max(0, Math.min(4, parsedDecimals))
+                    : defaults.currency_decimals,
+        };
+    } catch {
+        return defaults;
+    }
+};
+
 export default {
     toCents,
     fromCents,
     calculateTaxAmount,
     calculateTotalAmount,
     sumMonetary,
+    getWorkshopFinancialSettings,
 };

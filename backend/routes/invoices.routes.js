@@ -2,10 +2,45 @@ import express from "express";
 import pool from "../db.js";
 import { getCache, setCache, deleteCachePattern } from "../redis.js";
 import { authenticateToken, requireRole } from "../middleware/auth.js";
-import { calculateTaxAmount, calculateTotalAmount } from "../utils/financial.js";
+import {
+    calculateTaxAmount,
+    calculateTotalAmount,
+    getWorkshopFinancialSettings,
+} from "../utils/financial.js";
 
 const router = express.Router();
 router.use(authenticateToken);
+
+const VALID_INVOICE_STATUSES = ["pending", "paid", "overdue", "cancelled"];
+
+/**
+ * Invalidates cached invoice, work order, vehicle, owner, and dashboard entries.
+ */
+const invalidateInvoiceCaches = async () => {
+    await Promise.all([
+        deleteCachePattern("garage:cache:invoice*"),
+        deleteCachePattern("garage:cache:workorder*"),
+        deleteCachePattern("garage:cache:vehicle*"),
+        deleteCachePattern("garage:cache:owner*"),
+        deleteCachePattern("garage:cache:dashboard:*"),
+    ]);
+};
+
+/**
+ * Parses either tax_percentage (0..100) or legacy tax_rate (<1 fractional e.g. 0.05 -> 5%, >=1 treated as %).
+ */
+const resolveTaxPercentageInput = ({ tax_percentage, tax_rate }) => {
+    if (tax_percentage !== undefined && tax_percentage !== null && tax_percentage !== "") {
+        const parsed = parseFloat(tax_percentage);
+        return Number.isFinite(parsed) ? parsed : NaN;
+    }
+    if (tax_rate !== undefined && tax_rate !== null && tax_rate !== "") {
+        const parsedRate = parseFloat(tax_rate);
+        if (!Number.isFinite(parsedRate)) return NaN;
+        return parsedRate > 0 && parsedRate < 1 ? parsedRate * 100 : parsedRate;
+    }
+    return undefined;
+};
 
 // GET /api/invoices - List all invoices with owner and vehicle details
 router.get("/", async (req, res) => {
@@ -204,13 +239,21 @@ router.get("/:id", async (req, res) => {
 
 // POST /api/invoices/generate - Create or refresh Tax Invoice from a Work Order
 router.post("/generate", requireRole(["admin", "staff"]), async (req, res) => {
-    const { work_order_id, tax_rate = 0.05 } = req.body;
+    const { work_order_id } = req.body;
 
-    if (!work_order_id) {
+    if (!work_order_id || !String(work_order_id).trim()) {
         return res.status(400).json({ error: "Work order ID is required to generate invoice." });
     }
 
+    const parsedInputTax = resolveTaxPercentageInput(req.body);
+    if (Number.isNaN(parsedInputTax) || (parsedInputTax !== undefined && (parsedInputTax < 0 || parsedInputTax > 100))) {
+        return res.status(400).json({ error: "Tax percentage must be a valid number between 0 and 100." });
+    }
+
+    const client = await pool.connect();
     try {
+        await client.query("BEGIN");
+
         const woQuery = `
             SELECT 
                 w.work_order_id,
@@ -222,15 +265,29 @@ router.post("/generate", requireRole(["admin", "staff"]), async (req, res) => {
             FROM work_order_data w
             JOIN vehicles v ON w.vehicle_id = v.vehicle_id
             LEFT JOIN car_owners o ON v.owner_id = o.owner_id
-            WHERE UPPER(TRIM(w.work_order_id)) = UPPER(TRIM($1));
+            WHERE UPPER(TRIM(w.work_order_id)) = UPPER(TRIM($1))
+            FOR UPDATE OF w;
         `;
-        const woResult = await pool.query(woQuery, [work_order_id.trim()]);
+        const woResult = await client.query(woQuery, [String(work_order_id).trim()]);
 
         if (woResult.rows.length === 0) {
+            await client.query("ROLLBACK");
             return res.status(404).json({ error: `Work order '${work_order_id}' was not found.` });
         }
 
         const wo = woResult.rows[0];
+
+        const existingInvRes = await client.query(
+            "SELECT invoice_id, status FROM invoice_data WHERE work_order_id = $1 FOR UPDATE;",
+            [wo.work_order_id]
+        );
+        if (existingInvRes.rows.length > 0 && existingInvRes.rows[0].status === "paid") {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+                error: "This invoice has already been marked as 'Paid' and cannot be regenerated or overwritten.",
+                code: "INVOICE_PAID_LOCKED",
+            });
+        }
 
         // Calculate subtotal from items
         const itemsQuery = `
@@ -238,35 +295,25 @@ router.post("/generate", requireRole(["admin", "staff"]), async (req, res) => {
             FROM work_order_items
             WHERE UPPER(TRIM(work_order_id)) = UPPER(TRIM($1));
         `;
-        const itemsResult = await pool.query(itemsQuery, [wo.work_order_id]);
+        const itemsResult = await client.query(itemsQuery, [wo.work_order_id]);
         let subtotal = parseFloat(itemsResult.rows[0].calculated_subtotal || 0);
 
         if (subtotal === 0 && parseFloat(wo.total_cost || 0) > 0) {
             subtotal = parseFloat(wo.total_cost);
         }
 
-        // Resolve tax percentage from request body or workshop settings
-        let effectiveTaxPercentage = 5.0;
-        if (req.body.tax_percentage !== undefined && req.body.tax_percentage !== null) {
-            effectiveTaxPercentage = parseFloat(req.body.tax_percentage) || 0;
-        } else if (req.body.tax_rate !== undefined && req.body.tax_rate !== null) {
-            const tr = parseFloat(req.body.tax_rate) || 0;
-            effectiveTaxPercentage = tr <= 1 ? tr * 100 : tr;
-        } else {
-            try {
-                const sRes = await pool.query('SELECT tax_percentage::float FROM workshop_settings WHERE id = 1');
-                if (sRes.rows.length > 0 && sRes.rows[0].tax_percentage !== null) {
-                    effectiveTaxPercentage = parseFloat(sRes.rows[0].tax_percentage) || 5.0;
-                }
-            } catch (e) {
-                effectiveTaxPercentage = 5.0;
-            }
-        }
+        const settings = await getWorkshopFinancialSettings(client);
+        const decimals = settings.currency_decimals;
+        const effectiveTaxPercentage =
+            parsedInputTax !== undefined
+                ? parseFloat(parsedInputTax.toFixed(2))
+                : parseFloat(settings.tax_percentage.toFixed(2));
 
-        const taxAmount = calculateTaxAmount(subtotal, effectiveTaxPercentage);
-        const initialStatus = wo.status === 'completed' ? 'paid' : 'pending';
+        const taxAmount = calculateTaxAmount(subtotal, effectiveTaxPercentage, decimals);
+        const totalWithTax = calculateTotalAmount(subtotal, taxAmount, decimals);
+        const initialStatus = wo.status === "completed" ? "paid" : "pending";
 
-        // Upsert invoice record including tax_percentage and customer_vat
+        // Upsert invoice record including tax_percentage, customer_vat, and date_paid when auto-settled
         const upsertQuery = `
             INSERT INTO invoice_data (
                 work_order_id,
@@ -277,18 +324,27 @@ router.post("/generate", requireRole(["admin", "staff"]), async (req, res) => {
                 status,
                 customer_vat,
                 date_issued,
-                date_due
+                date_due,
+                date_paid
             )
-            VALUES ($1, $2, $3, $4, $5, $6::invoice_status, $7, CURRENT_DATE, CURRENT_DATE + INTERVAL '14 days')
+            VALUES (
+                $1, $2, $3, $4, $5, $6::invoice_status, $7, CURRENT_DATE,
+                CURRENT_DATE + INTERVAL '14 days',
+                CASE WHEN $6::text = 'paid' THEN CURRENT_DATE ELSE NULL END
+            )
             ON CONFLICT (work_order_id) DO UPDATE SET
                 subtotal = EXCLUDED.subtotal,
                 tax_percentage = EXCLUDED.tax_percentage,
                 tax_amount = EXCLUDED.tax_amount,
                 customer_vat = COALESCE(invoice_data.customer_vat, EXCLUDED.customer_vat),
-                status = CASE WHEN invoice_data.status = 'paid' THEN 'paid' ELSE EXCLUDED.status END
+                status = EXCLUDED.status,
+                date_paid = CASE
+                    WHEN EXCLUDED.status = 'paid' THEN COALESCE(invoice_data.date_paid, CURRENT_DATE)
+                    ELSE invoice_data.date_paid
+                END
             RETURNING *;
         `;
-        const invoiceResult = await pool.query(upsertQuery, [
+        const invoiceResult = await client.query(upsertQuery, [
             wo.work_order_id,
             wo.owner_id,
             subtotal,
@@ -301,23 +357,22 @@ router.post("/generate", requireRole(["admin", "staff"]), async (req, res) => {
         const invoice = invoiceResult.rows[0];
 
         try {
-            await pool.query(`
-                INSERT INTO audit_logs (work_order_id, event_type, description, payload_json)
-                VALUES ($1, 'INVOICE_GENERATED', $2, $3);
-            `, [
-                wo.work_order_id,
-                `Tax Invoice ${invoice.invoice_id} generated for total $${(subtotal + taxAmount).toFixed(2)}.`,
-                JSON.stringify({ invoice_id: invoice.invoice_id, subtotal, tax_amount: taxAmount }),
-            ]);
+            await client.query(
+                `INSERT INTO audit_logs (work_order_id, event_type, description, payload_json)
+                 VALUES ($1, 'INVOICE_GENERATED', $2, $3);`,
+                [
+                    wo.work_order_id,
+                    `Tax Invoice ${invoice.invoice_id} generated for total ${settings.currency_symbol}${totalWithTax.toFixed(decimals)}.`,
+                    JSON.stringify({ invoice_id: invoice.invoice_id, subtotal, tax_amount: taxAmount }),
+                ]
+            );
         } catch (auditErr) {
             console.warn("Notice: Audit log for invoice failed:", auditErr.message);
         }
 
-        // Flush caches
-        await deleteCachePattern("garage:cache:invoice*");
-        await deleteCachePattern("garage:cache:workorder*");
-        await deleteCachePattern("garage:cache:vehicle*");
-        await deleteCachePattern("garage:cache:owner*");
+        await client.query("COMMIT");
+
+        await invalidateInvoiceCaches();
 
         res.status(201).json({
             success: true,
@@ -325,8 +380,11 @@ router.post("/generate", requireRole(["admin", "staff"]), async (req, res) => {
             data: invoice,
         });
     } catch (err) {
+        await client.query("ROLLBACK");
         console.error("Error generating invoice:", err);
         res.status(500).json({ error: "Failed to generate invoice", details: err.message });
+    } finally {
+        client.release();
     }
 });
 
@@ -335,31 +393,31 @@ router.patch("/:id/status", requireRole(["admin"]), async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
 
-    const validStatuses = ['pending', 'paid', 'overdue', 'cancelled'];
-    if (!validStatuses.includes(status)) {
-        return res.status(400).json({ error: `Invalid status. Must be one of: ${validStatuses.join(', ')}` });
+    if (!VALID_INVOICE_STATUSES.includes(status)) {
+        return res.status(400).json({ error: `Invalid status. Must be one of: ${VALID_INVOICE_STATUSES.join(", ")}` });
     }
 
+    const client = await pool.connect();
     try {
+        await client.query("BEGIN");
         const query = `
             UPDATE invoice_data
             SET 
                 status = $1::invoice_status,
-                date_paid = CASE WHEN $1::text = 'paid' THEN CURRENT_DATE ELSE NULL END
+                date_paid = CASE WHEN $1::text = 'paid' THEN COALESCE(date_paid, CURRENT_DATE) ELSE NULL END
             WHERE UPPER(TRIM(invoice_id)) = UPPER(TRIM($2))
                OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($2))
             RETURNING *;
         `;
-        const result = await pool.query(query, [status, id.trim()]);
+        const result = await client.query(query, [status, id.trim()]);
 
         if (result.rows.length === 0) {
+            await client.query("ROLLBACK");
             return res.status(404).json({ error: "Invoice not found" });
         }
 
-        await deleteCachePattern("garage:cache:invoice*");
-        await deleteCachePattern("garage:cache:vehicle*");
-        await deleteCachePattern("garage:cache:owner*");
-        await deleteCachePattern("garage:cache:workorder*");
+        await client.query("COMMIT");
+        await invalidateInvoiceCaches();
 
         res.json({
             success: true,
@@ -367,52 +425,55 @@ router.patch("/:id/status", requireRole(["admin"]), async (req, res) => {
             data: result.rows[0],
         });
     } catch (err) {
+        await client.query("ROLLBACK");
         console.error("Error updating invoice status:", err);
         res.status(500).json({ error: "Failed to update invoice status", details: err.message });
+    } finally {
+        client.release();
     }
 });
 
-// Helper to update tax percentage on an invoice
-const updateInvoiceTax = async (id, taxVal, res) => {
-    let parsedTax = 5.0;
-    if (taxVal !== undefined && taxVal !== null) {
-        parsedTax = parseFloat(taxVal);
-    }
-    if (isNaN(parsedTax) || parsedTax < 0 || parsedTax > 100) {
+// Helper to atomically update tax percentage on an unlocked invoice inside a transaction
+const updateInvoiceTax = async (id, taxBody, res) => {
+    const parsedInput = resolveTaxPercentageInput(taxBody);
+    const parsedTax = parsedInput === undefined ? 5.0 : parsedInput;
+    if (Number.isNaN(parsedTax) || parsedTax < 0 || parsedTax > 100) {
         return res.status(400).json({ error: "Tax percentage must be a valid number between 0 and 100." });
     }
-    parsedTax = parseFloat(parsedTax.toFixed(2));
+    const cleanTax = parseFloat(parsedTax.toFixed(2));
 
+    const client = await pool.connect();
     try {
-        // Guard 1: Verify invoice exists and ensure it is NOT marked as paid
+        await client.query("BEGIN");
+
         const checkQuery = `
             SELECT invoice_id, work_order_id, status 
             FROM invoice_data 
             WHERE UPPER(TRIM(invoice_id)) = UPPER(TRIM($1))
-               OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($1));
+               OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($1))
+            FOR UPDATE;
         `;
-        const checkResult = await pool.query(checkQuery, [id.trim()]);
+        const checkResult = await client.query(checkQuery, [id.trim()]);
         if (checkResult.rows.length === 0) {
+            await client.query("ROLLBACK");
             return res.status(404).json({ error: "Invoice not found." });
         }
 
-        const currentInvoice = checkResult.rows[0];
-
-        // Hard lock: Once an invoice is marked as paid, tax percentage CANNOT be modified by anyone
-        if (currentInvoice.status === 'paid') {
+        if (checkResult.rows[0].status === "paid") {
+            await client.query("ROLLBACK");
             return res.status(403).json({
                 error: "This invoice has already been marked as 'Paid'. The tax percentage is locked and cannot be changed on settled invoices.",
                 code: "INVOICE_PAID_TAX_LOCKED",
             });
         }
 
+        const settings = await getWorkshopFinancialSettings(client);
         const query = `
             UPDATE invoice_data
             SET 
                 tax_percentage = $1,
-                tax_amount = ROUND(subtotal * ($1 / 100.0), 2)
-            WHERE UPPER(TRIM(invoice_id)) = UPPER(TRIM($2))
-               OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($2))
+                tax_amount = ROUND(subtotal * ($1 / 100.0), $2)
+            WHERE invoice_id = $3
             RETURNING 
                 invoice_id,
                 work_order_id,
@@ -427,41 +488,46 @@ const updateInvoiceTax = async (id, taxVal, res) => {
                 TO_CHAR(date_due, 'YYYY-MM-DD') AS date_due,
                 TO_CHAR(date_paid, 'YYYY-MM-DD') AS date_paid;
         `;
-        const result = await pool.query(query, [parsedTax, id.trim()]);
-
-        if (result.rows.length === 0) {
-            return res.status(404).json({ error: "Invoice not found." });
-        }
-
+        const result = await client.query(query, [
+            cleanTax,
+            settings.currency_decimals,
+            checkResult.rows[0].invoice_id,
+        ]);
         const updated = result.rows[0];
 
-        // Audit log
         try {
-            await pool.query(`
-                INSERT INTO audit_logs (work_order_id, event_type, description, payload_json)
-                VALUES ($1, 'INVOICE_TAX_UPDATED', $2, $3);
-            `, [
-                updated.work_order_id,
-                `Invoice ${updated.invoice_id} tax rate updated to ${parsedTax}%. Tax: ${updated.tax_amount}, Total: ${updated.total_amount}.`,
-                JSON.stringify({ invoice_id: updated.invoice_id, tax_percentage: parsedTax, tax_amount: updated.tax_amount, total_amount: updated.total_amount }),
-            ]);
+            await client.query(
+                `INSERT INTO audit_logs (work_order_id, event_type, description, payload_json)
+                 VALUES ($1, 'INVOICE_TAX_UPDATED', $2, $3);`,
+                [
+                    updated.work_order_id,
+                    `Invoice ${updated.invoice_id} tax rate updated to ${cleanTax}%. Tax: ${updated.tax_amount}, Total: ${updated.total_amount}.`,
+                    JSON.stringify({
+                        invoice_id: updated.invoice_id,
+                        tax_percentage: cleanTax,
+                        tax_amount: updated.tax_amount,
+                        total_amount: updated.total_amount,
+                    }),
+                ]
+            );
         } catch (auditErr) {
             console.warn("Notice: Audit log for invoice tax update failed:", auditErr.message);
         }
 
-        await deleteCachePattern("garage:cache:invoice*");
-        await deleteCachePattern("garage:cache:workorder*");
-        await deleteCachePattern("garage:cache:vehicle*");
-        await deleteCachePattern("garage:cache:owner*");
+        await client.query("COMMIT");
+        await invalidateInvoiceCaches();
 
         return res.json({
             success: true,
-            message: `Invoice tax updated to ${parsedTax}%. Total amount recalculated.`,
+            message: `Invoice tax updated to ${cleanTax}%. Total amount recalculated.`,
             data: updated,
         });
     } catch (err) {
+        await client.query("ROLLBACK");
         console.error("Error updating invoice tax percentage:", err);
         return res.status(500).json({ error: "Failed to update invoice tax percentage", details: err.message });
+    } finally {
+        client.release();
     }
 };
 
@@ -533,113 +599,172 @@ router.patch("/:id/customer-vat", requireRole(["admin"]), async (req, res) => {
 // PATCH /api/invoices/:id/tax - Update invoice tax percentage
 router.patch("/:id/tax", requireRole(["admin"]), async (req, res) => {
     const { id } = req.params;
-    const taxVal = req.body.tax_percentage !== undefined ? req.body.tax_percentage : req.body.tax_rate;
-    return updateInvoiceTax(id, taxVal, res);
+    return updateInvoiceTax(id, req.body, res);
 });
 
 // PUT /api/invoices/:id/tax - Alias
 router.put("/:id/tax", requireRole(["admin"]), async (req, res) => {
     const { id } = req.params;
-    const taxVal = req.body.tax_percentage !== undefined ? req.body.tax_percentage : req.body.tax_rate;
-    return updateInvoiceTax(id, taxVal, res);
+    return updateInvoiceTax(id, req.body, res);
 });
 
-// PATCH /api/invoices/:id - General update (supports customer_vat, tax_percentage and/or status)
+// PATCH /api/invoices/:id - General atomic multi-field update (supports customer_vat, tax_percentage/tax_rate, and/or status)
 router.patch("/:id", requireRole(["admin"]), async (req, res) => {
     const { id } = req.params;
     const { customer_vat, sync_master_profile = false, tax_percentage, tax_rate, status } = req.body;
 
-    if (customer_vat !== undefined && tax_percentage === undefined && tax_rate === undefined && status === undefined) {
-        const cleanVat = customer_vat !== null ? String(customer_vat).trim() : "";
-        try {
-            const checkRes = await pool.query(
-                "SELECT invoice_id, status FROM invoice_data WHERE UPPER(TRIM(invoice_id)) = UPPER(TRIM($1)) OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($1));",
-                [id.trim()]
-            );
-            if (checkRes.rows.length === 0) return res.status(404).json({ error: "Invoice not found" });
-            if (checkRes.rows[0].status === "paid") {
-                return res.status(403).json({
-                    error: "This invoice is finalized and marked as 'Paid'. Statutory tax numbers cannot be modified on settled tax invoices.",
-                    code: "INVOICE_PAID_VAT_LOCKED",
-                });
-            }
-            const result = await pool.query(
-                "UPDATE invoice_data SET customer_vat = $1 WHERE UPPER(TRIM(invoice_id)) = UPPER(TRIM($2)) OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($2)) RETURNING *;",
-                [cleanVat, id.trim()]
-            );
-            const inv = result.rows[0];
-            if (sync_master_profile && inv.owner_id && cleanVat) {
-                await pool.query("UPDATE car_owners SET vat_number = $1 WHERE owner_id = $2;", [cleanVat, inv.owner_id]);
-                await deleteCachePattern("garage:cache:owner*");
-            }
-            await deleteCachePattern("garage:cache:invoice*");
-            return res.json({ success: true, message: "Customer VAT updated.", data: inv });
-        } catch (err) {
-            return res.status(500).json({ error: "Failed to update customer VAT", details: err.message });
-        }
+    const hasVat = customer_vat !== undefined;
+    const parsedTaxInput = resolveTaxPercentageInput({ tax_percentage, tax_rate });
+    const hasTax = parsedTaxInput !== undefined;
+    const hasStatus = status !== undefined;
+
+    if (!hasVat && !hasTax && !hasStatus) {
+        return res.status(400).json({
+            error: "No valid fields provided to update (customer_vat, tax_percentage, or status required).",
+        });
     }
 
-    if (tax_percentage !== undefined || tax_rate !== undefined) {
-        const taxVal = tax_percentage !== undefined ? tax_percentage : tax_rate;
-        return updateInvoiceTax(id, taxVal, res);
+    if (hasTax && (Number.isNaN(parsedTaxInput) || parsedTaxInput < 0 || parsedTaxInput > 100)) {
+        return res.status(400).json({ error: "Tax percentage must be a valid number between 0 and 100." });
     }
 
-    if (status !== undefined) {
-        const validStatuses = ['pending', 'paid', 'overdue', 'cancelled'];
-        if (!validStatuses.includes(status)) {
-            return res.status(400).json({ error: `Invalid status. Must be one of: ${validStatuses.join(', ')}` });
+    if (hasStatus && !VALID_INVOICE_STATUSES.includes(status)) {
+        return res.status(400).json({ error: `Invalid status. Must be one of: ${VALID_INVOICE_STATUSES.join(", ")}` });
+    }
+
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+
+        const checkRes = await client.query(
+            `SELECT invoice_id, work_order_id, owner_id, subtotal, tax_percentage::float, status, customer_vat
+             FROM invoice_data
+             WHERE UPPER(TRIM(invoice_id)) = UPPER(TRIM($1))
+                OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($1))
+             FOR UPDATE;`,
+            [id.trim()]
+        );
+
+        if (checkRes.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({ error: "Invoice not found." });
         }
-        try {
-            const query = `
-                UPDATE invoice_data
-                SET 
-                    status = $1::invoice_status,
-                    date_paid = CASE WHEN $1::text = 'paid' THEN CURRENT_DATE ELSE NULL END
-                WHERE UPPER(TRIM(invoice_id)) = UPPER(TRIM($2))
-                   OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($2))
-                RETURNING *;
-            `;
-            const result = await pool.query(query, [status, id.trim()]);
-            if (result.rows.length === 0) {
-                return res.status(404).json({ error: "Invoice not found" });
-            }
-            await deleteCachePattern("garage:cache:invoice*");
-            await deleteCachePattern("garage:cache:vehicle*");
-            await deleteCachePattern("garage:cache:owner*");
-            await deleteCachePattern("garage:cache:workorder*");
-            return res.json({
-                success: true,
-                message: `Invoice status updated to ${status}.`,
-                data: result.rows[0],
+
+        const existing = checkRes.rows[0];
+        if (existing.status === "paid" && (hasVat || hasTax)) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+                error: "This invoice is finalized and marked as 'Paid'. Statutory VAT numbers and tax rates cannot be modified on settled invoices.",
+                code: hasVat ? "INVOICE_PAID_VAT_LOCKED" : "INVOICE_PAID_TAX_LOCKED",
             });
-        } catch (err) {
-            console.error("Error updating invoice:", err);
-            return res.status(500).json({ error: "Failed to update invoice", details: err.message });
         }
-    }
 
-    return res.status(400).json({ error: "No valid fields provided to update (status or tax_percentage required)." });
+        const settings = await getWorkshopFinancialSettings(client);
+        const cleanVat = hasVat ? (customer_vat !== null ? String(customer_vat).trim() : "") : existing.customer_vat;
+        const nextTaxPct = hasTax ? parseFloat(parsedTaxInput.toFixed(2)) : Number(existing.tax_percentage ?? settings.tax_percentage);
+        const nextStatus = hasStatus ? status : existing.status;
+
+        const updateRes = await client.query(
+            `UPDATE invoice_data
+             SET
+                 customer_vat = $1,
+                 tax_percentage = $2,
+                 tax_amount = CASE
+                     WHEN $3::boolean THEN ROUND(subtotal * ($2 / 100.0), $4)
+                     ELSE tax_amount
+                 END,
+                 status = $5::invoice_status,
+                 date_paid = CASE
+                     WHEN $6::boolean AND $5::text = 'paid' THEN COALESCE(date_paid, CURRENT_DATE)
+                     WHEN $6::boolean AND $5::text != 'paid' THEN NULL
+                     ELSE date_paid
+                 END
+             WHERE invoice_id = $7
+             RETURNING
+                 invoice_id,
+                 work_order_id,
+                 owner_id,
+                 subtotal,
+                 tax_percentage::float,
+                 tax_amount,
+                 total_amount,
+                 status,
+                 customer_vat,
+                 TO_CHAR(date_issued, 'YYYY-MM-DD') AS date_issued,
+                 TO_CHAR(date_due, 'YYYY-MM-DD') AS date_due,
+                 TO_CHAR(date_paid, 'YYYY-MM-DD') AS date_paid;`,
+            [
+                cleanVat,
+                nextTaxPct,
+                hasTax,
+                settings.currency_decimals,
+                nextStatus,
+                hasStatus,
+                existing.invoice_id,
+            ]
+        );
+        const updated = updateRes.rows[0];
+
+        if (hasVat && sync_master_profile && updated.owner_id && cleanVat) {
+            await client.query("UPDATE car_owners SET vat_number = $1 WHERE owner_id = $2;", [
+                cleanVat,
+                updated.owner_id,
+            ]);
+        }
+
+        await client.query("COMMIT");
+        await invalidateInvoiceCaches();
+
+        return res.json({
+            success: true,
+            message: `Invoice ${updated.invoice_id} updated successfully.`,
+            data: updated,
+        });
+    } catch (err) {
+        await client.query("ROLLBACK");
+        console.error("Error updating invoice:", err);
+        return res.status(500).json({ error: "Failed to update invoice", details: err.message });
+    } finally {
+        client.release();
+    }
 });
 
-// DELETE /api/invoices/:id - Delete an invoice
+// DELETE /api/invoices/:id - Delete an unlocked invoice
 router.delete("/:id", authenticateToken, requireRole(["admin"]), async (req, res) => {
     const { id } = req.params;
     const cleanId = (id || "").trim();
 
+    const client = await pool.connect();
     try {
-        const result = await pool.query(
-            "DELETE FROM invoice_data WHERE UPPER(TRIM(invoice_id)) = UPPER(TRIM($1)) OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($1)) RETURNING *;",
+        await client.query("BEGIN");
+
+        const checkRes = await client.query(
+            `SELECT invoice_id, status
+             FROM invoice_data
+             WHERE UPPER(TRIM(invoice_id)) = UPPER(TRIM($1))
+                OR UPPER(TRIM(work_order_id)) = UPPER(TRIM($1))
+             FOR UPDATE;`,
             [cleanId]
         );
-
-        if (result.rows.length === 0) {
+        if (checkRes.rows.length === 0) {
+            await client.query("ROLLBACK");
             return res.status(404).json({ error: "Invoice not found." });
         }
+        if (checkRes.rows[0].status === "paid") {
+            await client.query("ROLLBACK");
+            return res.status(403).json({
+                error: "Paid invoices cannot be deleted to preserve financial records.",
+                code: "INVOICE_PAID_DELETE_LOCKED",
+            });
+        }
 
-        await deleteCachePattern("garage:cache:invoice*");
-        await deleteCachePattern("garage:cache:vehicle*");
-        await deleteCachePattern("garage:cache:owner*");
-        await deleteCachePattern("garage:cache:workorder*");
+        const result = await client.query(
+            "DELETE FROM invoice_data WHERE invoice_id = $1 RETURNING *;",
+            [checkRes.rows[0].invoice_id]
+        );
+
+        await client.query("COMMIT");
+        await invalidateInvoiceCaches();
 
         res.json({
             success: true,
@@ -647,8 +772,11 @@ router.delete("/:id", authenticateToken, requireRole(["admin"]), async (req, res
             deletedInvoice: result.rows[0],
         });
     } catch (err) {
+        await client.query("ROLLBACK");
         console.error("Error deleting invoice:", err);
         res.status(500).json({ error: "Failed to delete invoice", details: err.message });
+    } finally {
+        client.release();
     }
 });
 

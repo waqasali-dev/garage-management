@@ -5,22 +5,49 @@ import React from 'react';
  * Formats headings, tables, bold, italics, lists, inline code, and codeblocks cleanly.
  */
 export default function MarkdownRenderer({ content = '' }) {
-    if (!content) return null;
+    if (content === null || content === undefined || content === '') return null;
+
+    const normalizedContent =
+        typeof content === 'string'
+            ? content
+            : typeof content === 'object'
+              ? JSON.stringify(content, null, 2)
+              : String(content);
+
+    if (!normalizedContent.trim()) return null;
+
+    const escapeHtml = (str) =>
+        str
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
 
     const renderFormattedText = (text) => {
         if (!text) return '';
 
-        // Bold & Italic replacements
-        let formatted = text
+        // Extract inline code first so emphasis markers inside SQL/code spans are preserved verbatim
+        const codePlaceholders = [];
+        const withPlaceholders = String(text).replace(/`([^`]+)`/g, (_, code) => {
+            const idx = codePlaceholders.length;
+            codePlaceholders.push(`<code class="md-inline-code">${escapeHtml(code)}</code>`);
+            return `\uE000MDCODE${idx}\uE000`;
+        });
+
+        // Escape raw HTML before applying safe markdown emphasis tags
+        let formatted = escapeHtml(withPlaceholders)
             .replace(/\*\*\*(.*?)\*\*\*/g, '<strong><em>$1</em></strong>')
             .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-            .replace(/\*(.*?)\*/g, '<em>$1</em>')
-            .replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>');
+            .replace(/\*(.*?)\*/g, '<em>$1</em>');
+
+        // Restore escaped inline code spans
+        formatted = formatted.replace(/\uE000MDCODE(\d+)\uE000/g, (_, idx) => codePlaceholders[Number(idx)] || '');
 
         return formatted;
     };
 
-    const lines = content.split('\n');
+    const lines = normalizedContent.split('\n');
     const elements = [];
     let inCodeBlock = false;
     let codeBlockLang = '';

@@ -23,7 +23,7 @@ export async function runVehicleTypeMigration() {
                 WHEN LOWER(model) ~ '(micro|smart|mini|cooper|yaris|fiat 500|500|micra|i10|spark|picanto|beetle|twingo|fortwo)' THEN 'Micro car'
                 ELSE COALESCE(vehicle_type, 'Sedan')
             END
-            WHERE vehicle_type IS NULL OR vehicle_type = 'Sedan';
+            WHERE vehicle_type IS NULL OR TRIM(vehicle_type) = '';
         `);
 
         await client.query("COMMIT;");
