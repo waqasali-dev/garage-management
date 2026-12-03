@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import StyledLoading from './StyledLoading';
@@ -36,6 +36,23 @@ const getInitials = (name) => {
     return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 };
 
+const resolveOrderAmount = (order) => {
+    const actual = parseFloat(order.total_cost);
+    const estimated = parseFloat(order.estimated_cost);
+    if (Number.isFinite(actual) && actual > 0) return actual;
+    if (Number.isFinite(estimated) && estimated > 0) return estimated;
+    return Number.isFinite(actual) ? actual : 0;
+};
+
+const escapeCsvCell = (val) => {
+    if (val === null || val === undefined) return '""';
+    let str = String(val).replace(/"/g, '""');
+    if (/^[\s\u0000-\u001F]*[=+\-@\t\r\n%]/.test(str)) {
+        str = `'${str}`;
+    }
+    return `"${str}"`;
+};
+
 export default function WorkOrders() {
     const navigate = useNavigate();
     const { currency, formatCurrency } = useCurrency();
@@ -49,9 +66,18 @@ export default function WorkOrders() {
     const [deleteTarget, setDeleteTarget] = useState(null);
     const [isDeleting, setIsDeleting] = useState(false);
 
+    const notificationTimerRef = useRef(null);
+
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
+
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4000);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 4000);
     };
 
     const fetchWorkOrders = async () => {
@@ -104,20 +130,24 @@ export default function WorkOrders() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    // Filter Logic
+    // Filter Logic: Combine header searchTerm and toolbar filterTerm with logical AND
+    const matchesOrderQuery = (order, rawQuery) => {
+        const q = rawQuery.trim().toLowerCase();
+        if (!q) return true;
+        return (
+            (order.work_order_id || '').toLowerCase().includes(q) ||
+            (order.make || '').toLowerCase().includes(q) ||
+            (order.model || '').toLowerCase().includes(q) ||
+            (order.vin || '').toLowerCase().includes(q) ||
+            (order.license_plate || '').toLowerCase().includes(q) ||
+            (order.owner_name || '').toLowerCase().includes(q) ||
+            (order.assigned_staff_name || '').toLowerCase().includes(q)
+        );
+    };
+
     const filteredOrders = workOrders.filter((order) => {
-        const query = (searchTerm || filterTerm).toLowerCase();
-        const matchesQuery =
-            (order.work_order_id || '').toLowerCase().includes(query) ||
-            (order.make || '').toLowerCase().includes(query) ||
-            (order.model || '').toLowerCase().includes(query) ||
-            (order.vin || '').toLowerCase().includes(query) ||
-            (order.license_plate || '').toLowerCase().includes(query) ||
-            (order.owner_name || '').toLowerCase().includes(query) ||
-            (order.assigned_staff_name || '').toLowerCase().includes(query);
-
+        const matchesQuery = matchesOrderQuery(order, searchTerm) && matchesOrderQuery(order, filterTerm);
         const matchesStatus = statusFilter === 'all' || order.status === statusFilter;
-
         return matchesQuery && matchesStatus;
     });
 
@@ -134,29 +164,35 @@ export default function WorkOrders() {
             showNotification('No orders to export', 'warning');
             return;
         }
+        const parsedDecimals = Number(currency?.decimals);
+        const decimals = Number.isInteger(parsedDecimals) ? parsedDecimals : 2;
         const headers = ['Work Order ID', 'Status', 'Make', 'Model', 'Year', 'Plate', 'VIN', 'Owner', 'Lead Tech', 'Bay', 'Total Cost', 'Created At'];
         const rows = filteredOrders.map((o) => [
-            o.work_order_id,
-            o.status,
-            `"${o.make || ''}"`,
-            `"${o.model || ''}"`,
-            o.year || '',
-            `"${o.license_plate || ''}"`,
-            `"${o.vin || ''}"`,
-            `"${o.owner_name || ''}"`,
-            `"${o.assigned_staff_name || ''}"`,
-            o.bay_assigned || '',
-            parseFloat(o.total_cost || o.estimated_cost || 0).toFixed(2),
-            `"${o.created_at || ''}"`,
+            escapeCsvCell(o.work_order_id),
+            escapeCsvCell(o.status),
+            escapeCsvCell(o.make || ''),
+            escapeCsvCell(o.model || ''),
+            escapeCsvCell(o.year || ''),
+            escapeCsvCell(o.license_plate || ''),
+            escapeCsvCell(o.vin || ''),
+            escapeCsvCell(o.owner_name || ''),
+            escapeCsvCell(o.assigned_staff_name || ''),
+            escapeCsvCell(o.bay_assigned || ''),
+            escapeCsvCell(resolveOrderAmount(o).toFixed(decimals)),
+            escapeCsvCell(o.created_at || ''),
         ]);
-        const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
-        const encodedUri = encodeURI(csvContent);
+        const csvString = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows.map((r) => r.join(','))].join('\r\n');
+        const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
-        link.setAttribute('href', encodedUri);
-        link.setAttribute('download', `precision_garage_work_orders_${new Date().toISOString().split('T')[0]}.csv`);
+        const now = new Date();
+        const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        link.href = url;
+        link.download = `precision_garage_work_orders_${localDate}.csv`;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        URL.revokeObjectURL(url);
         showNotification(`📥 Exported ${filteredOrders.length} orders to CSV successfully!`, 'success');
     };
 
@@ -420,7 +456,7 @@ export default function WorkOrders() {
                                                             {order.bay_assigned || '--'}
                                                         </td>
                                                         <td className="font-mono" style={{ color: 'var(--accent-yellow)', fontWeight: 700 }}>
-                                                            {formatCurrency(order.total_cost || order.estimated_cost || 0)}
+                                                            {formatCurrency(resolveOrderAmount(order))}
                                                         </td>
                                                         <td className="text-muted font-mono" style={{ fontSize: '11px' }}>
                                                             {formattedDate}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import Sidebar from './Sidebar';
 import TaxInvoiceModal from './TaxInvoiceModal';
@@ -48,6 +48,26 @@ const SHOP_STATUS_STEPS = [
     { key: 'ready', label: 'Ready for Pickup', shortLabel: 'Ready', icon: 'task_alt' },
     { key: 'completed', label: 'Completed (Picked Up)', shortLabel: 'Completed', icon: 'check_circle' },
 ];
+
+const toLocalDateString = (dateInput = new Date()) => {
+    if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+        return dateInput.trim();
+    }
+    const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+    if (Number.isNaN(d.getTime())) {
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    }
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+const resolveOrderAmount = (order) => {
+    const actual = parseFloat(order?.total_cost);
+    const estimated = parseFloat(order?.estimated_cost);
+    if (Number.isFinite(actual) && actual > 0) return actual;
+    if (Number.isFinite(estimated) && estimated > 0) return estimated;
+    return Number.isFinite(actual) ? actual : 0;
+};
 
 export default function WorkOrderDetails() {
     const { id } = useParams();
@@ -102,9 +122,25 @@ export default function WorkOrderDetails() {
     const [isSlotsLoading, setIsSlotsLoading] = useState(false);
     const [isSavingSchedule, setIsSavingSchedule] = useState(false);
 
+    const isMountedRef = useRef(true);
+    const fetchAbortRef = useRef(null);
+    const notificationTimerRef = useRef(null);
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            if (fetchAbortRef.current) fetchAbortRef.current.abort();
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
+
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4000);
+        notificationTimerRef.current = setTimeout(() => {
+            if (isMountedRef.current) setNotification(null);
+        }, 4000);
     };
 
     const handleDeleteOrder = async () => {
@@ -151,48 +187,63 @@ export default function WorkOrderDetails() {
     };
 
     const fetchOrderDetails = async () => {
+        if (fetchAbortRef.current) {
+            fetchAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        fetchAbortRef.current = controller;
+
         setIsLoading(true);
         try {
             const cleanId = id ? id.replace('#', '').trim() : '';
             if (!cleanId || cleanId.toLowerCase() === 'details') {
-                const listRes = await fetch(`${API_BASE_URL}/work-orders`);
-                if (listRes.ok) {
+                const listRes = await fetch(`${API_BASE_URL}/work-orders`, { signal: controller.signal });
+                if (listRes.ok && !controller.signal.aborted && isMountedRef.current) {
                     const listJson = await listRes.json();
                     if (listJson.success && Array.isArray(listJson.data) && listJson.data.length > 0) {
                         navigate(`/work-orders/${listJson.data[0].work_order_id}`, { replace: true });
                         return;
                     }
                 }
-                setIsLoading(false);
-                setOrder(null);
+                if (!controller.signal.aborted && isMountedRef.current) {
+                    setIsLoading(false);
+                    setOrder(null);
+                }
                 return;
             }
 
-            const res = await fetch(`${API_BASE_URL}/work-orders/${encodeURIComponent(cleanId)}`);
+            const res = await fetch(`${API_BASE_URL}/work-orders/${encodeURIComponent(cleanId)}`, {
+                signal: controller.signal,
+            });
+            if (controller.signal.aborted || !isMountedRef.current) return;
+
             if (!res.ok) {
                 showNotification('Failed to load work order from database', 'error');
                 setOrder(null);
                 return;
             }
             const json = await res.json();
-            if (json.success && json.data) {
+            if (json.success && json.data && !controller.signal.aborted && isMountedRef.current) {
                 setOrder(json.data);
                 fetchInvoiceDetails(json.data.work_order_id);
             }
         } catch (err) {
+            if (err.name === 'AbortError' || !isMountedRef.current) return;
             console.error('Error loading work order:', err);
             showNotification(`Database error: ${err.message}`, 'error');
         } finally {
-            setIsLoading(false);
+            if (isMountedRef.current && !controller.signal.aborted) {
+                setIsLoading(false);
+            }
         }
     };
 
     const fetchInventoryForPicker = async () => {
         try {
             const res = await fetch(`${API_BASE_URL}/inventory/items`);
-            if (res.ok) {
+            if (res.ok && isMountedRef.current) {
                 const json = await res.json();
-                if (json.success && Array.isArray(json.data)) {
+                if (json.success && Array.isArray(json.data) && isMountedRef.current) {
                     setInventoryList(json.data);
                 }
             }
@@ -202,6 +253,19 @@ export default function WorkOrderDetails() {
     };
 
     useEffect(() => {
+        // Reset per-order transient state when navigating between work orders
+        setOrder(null);
+        setInvoiceData(null);
+        setIsAddItemModalOpen(false);
+        setPartSearchQuery('');
+        setItemFormData({ part_id: '', description: '', quantity_or_hours: '1', unit_price: '' });
+        setIsEditScheduleModalOpen(false);
+        setIsDeleteModalOpen(false);
+        setDeleteItemTarget(null);
+        setIsFullLogOpen(false);
+        setActiveLightboxMedia(null);
+        setNoteText('');
+
         fetchOrderDetails();
         fetchInventoryForPicker();
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -214,16 +278,20 @@ export default function WorkOrderDetails() {
                 fetch(`${API_BASE_URL}/bays`),
                 fetch(`${API_BASE_URL}/staff`),
             ]);
-            if (baysRes.ok) {
+            if (baysRes.ok && isMountedRef.current) {
                 const bJson = await baysRes.json();
                 if (bJson.success && Array.isArray(bJson.data)) {
                     setBaysList(bJson.data.filter((b) => b.is_active !== false));
                 }
             }
-            if (staffRes.ok) {
+            if (staffRes.ok && isMountedRef.current) {
                 const sJson = await staffRes.json();
                 if (sJson.success && Array.isArray(sJson.data)) {
-                    setStaffList(sJson.data.filter((s) => s.status !== 'suspended'));
+                    setStaffList(
+                        sJson.data.filter(
+                            (s) => !s.is_suspended && s.is_active !== false && s.status !== 'suspended'
+                        )
+                    );
                 }
             }
         } catch (err) {
@@ -236,7 +304,7 @@ export default function WorkOrderDetails() {
         setIsSlotsLoading(true);
         try {
             const res = await fetch(`${API_BASE_URL}/bays/${encodeURIComponent(bayId)}/available-slots?date=${date}`);
-            if (res.ok) {
+            if (res.ok && isMountedRef.current) {
                 const json = await res.json();
                 if (json.success && Array.isArray(json.slots)) {
                     setScheduleSlots(json.slots);
@@ -245,16 +313,17 @@ export default function WorkOrderDetails() {
         } catch (err) {
             console.error('Error fetching slots for edit schedule:', err);
         } finally {
-            setIsSlotsLoading(false);
+            if (isMountedRef.current) setIsSlotsLoading(false);
         }
     };
 
     const handleOpenEditSchedule = () => {
         fetchBaysAndStaff();
         const initialBay = order?.appointment?.bay_id || order?.bay_assigned || 'B1';
-        const initialDate = order?.appointment?.appointment_date || (order?.scheduled_start ? order.scheduled_start.substring(0, 10) : new Date().toISOString().substring(0, 10));
-        const initialStart = order?.appointment?.start_time || (order?.scheduled_start ? order.scheduled_start.substring(11, 16) : '');
-        const initialEnd = order?.appointment?.end_time || (order?.scheduled_end ? order.scheduled_end.substring(11, 16) : '');
+        const initialDate = order?.appointment?.appointment_date
+            || (order?.scheduled_start ? toLocalDateString(order.scheduled_start) : toLocalDateString());
+        const initialStart = order?.appointment?.start_time || (typeof order?.scheduled_start === 'string' && order.scheduled_start.length >= 16 ? order.scheduled_start.substring(11, 16) : '');
+        const initialEnd = order?.appointment?.end_time || (typeof order?.scheduled_end === 'string' && order.scheduled_end.length >= 16 ? order.scheduled_end.substring(11, 16) : '');
         const initialStaff = order?.assigned_staff_id || '';
 
         setEditScheduleForm({
@@ -275,13 +344,22 @@ export default function WorkOrderDetails() {
             return;
         }
 
+        const resolvedStaffId = editScheduleForm.assigned_staff_id
+            ? parseInt(editScheduleForm.assigned_staff_id, 10)
+            : null;
+        const unassignStaff = !editScheduleForm.assigned_staff_id;
+
         setIsSavingSchedule(true);
         try {
             if (order.appointment?.appointment_id) {
                 const res = await fetch(`${API_BASE_URL}/appointments/${encodeURIComponent(order.appointment.appointment_id)}`, {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(editScheduleForm),
+                    body: JSON.stringify({
+                        ...editScheduleForm,
+                        assigned_staff_id: resolvedStaffId,
+                        unassign_staff: unassignStaff,
+                    }),
                 });
                 const json = await res.json();
                 if (!res.ok) {
@@ -299,13 +377,21 @@ export default function WorkOrderDetails() {
                         appointment_date: editScheduleForm.appointment_date,
                         start_time: editScheduleForm.start_time,
                         end_time: editScheduleForm.end_time,
-                        assigned_staff_id: editScheduleForm.assigned_staff_id,
+                        assigned_staff_id: resolvedStaffId,
+                        unassign_staff: unassignStaff,
                     }),
                 });
                 const json = await res.json();
                 if (!res.ok) {
                     showNotification(json.error || 'Failed to assign bay schedule', 'error');
                     return;
+                }
+                if (unassignStaff && order.assigned_staff_id) {
+                    await fetch(`${API_BASE_URL}/staff/work-orders/${encodeURIComponent(order.work_order_id)}/details`, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ assigned_staff_id: null }),
+                    }).catch(() => {});
                 }
                 showNotification('🎉 Vehicle scheduled to bay successfully!', 'success');
             }
@@ -314,7 +400,7 @@ export default function WorkOrderDetails() {
         } catch (err) {
             showNotification(`Error: ${err.message}`, 'error');
         } finally {
-            setIsSavingSchedule(false);
+            if (isMountedRef.current) setIsSavingSchedule(false);
         }
     };
 
@@ -599,15 +685,35 @@ export default function WorkOrderDetails() {
         );
     }
 
+    // Open Add Part/Labor modal with fresh inputs
+    const openAddItemModal = (nextType) => {
+        if (order?.status === 'completed' || order?.status === 'cancelled') {
+            showNotification('Locked work orders cannot be modified.', 'warning');
+            return;
+        }
+        setItemType(nextType);
+        setPartSearchQuery('');
+        setItemFormData({ part_id: '', description: '', quantity_or_hours: '1', unit_price: '' });
+        fetchInventoryForPicker();
+        setIsAddItemModalOpen(true);
+    };
+
+    const closeAddItemModal = () => {
+        setIsAddItemModalOpen(false);
+        setPartSearchQuery('');
+        setItemFormData({ part_id: '', description: '', quantity_or_hours: '1', unit_price: '' });
+    };
+
     // Financial totals: calculate from items breakdown, or fallback to intake total_cost / estimated_cost
     const itemsList = order.items || [];
     const itemsSum = itemsList.reduce(
-        (sum, item) => sum + parseFloat(item.total_price || (item.quantity_or_hours * item.unit_price) || 0),
+        (sum, item) => sum + parseFloat(item.total_price ?? ((Number(item.quantity_or_hours) || 0) * (Number(item.unit_price) || 0))),
         0
     );
-    const fallbackCost = parseFloat(order.total_cost || order.estimated_cost || 0);
+    const fallbackCost = resolveOrderAmount(order);
     const subtotal = itemsList.length > 0 ? itemsSum : fallbackCost;
     const total = subtotal;
+    const isOrderLocked = order.status === 'completed' || order.status === 'cancelled';
 
     // Timeline list
     const timelineList = order.timeline || [];
@@ -673,7 +779,7 @@ export default function WorkOrderDetails() {
                                             <span className="material-symbols-outlined">arrow_back</span>
                                         </Link>
                                         <h2 className="order-id">{order.work_order_id}</h2>
-                                        <span className={`badge badge-${order.status === 'in_progress' ? 'warning' : order.status === 'ready' ? 'cyan' : order.status === 'completed' ? 'success' : 'info'} font-mono`}>
+                                        <span className={`badge badge-${order.status === 'in_progress' ? 'warning' : order.status === 'ready' ? 'cyan' : order.status === 'completed' ? 'success' : order.status === 'cancelled' ? 'error' : 'info'} font-mono`}>
                                             {(order.status === 'ready' ? 'READY FOR PICKUP' : order.status === 'completed' ? 'COMPLETED (PICKED UP)' : order.status || 'received').replace('_', ' ').toUpperCase()}
                                         </span>
                                     </div>
@@ -746,8 +852,8 @@ export default function WorkOrderDetails() {
                                     </span>
                                 )}
 
-                                {/* Delete Work Order Button (Only allowed in Received, Scheduled & Diagnosed phases) */}
-                                {(order.status === 'received' || order.status === 'diagnosed' || order.status === 'scheduled') && (
+                                {/* Delete Work Order Button (Only allowed in Received & Diagnosed phases) */}
+                                {(order.status === 'received' || order.status === 'diagnosed') && (
                                     <button
                                         type="button"
                                         onClick={() => setIsDeleteModalOpen(true)}
@@ -766,15 +872,15 @@ export default function WorkOrderDetails() {
                                             cursor: 'pointer',
                                             transition: 'all 0.2s ease',
                                         }}
-                                        title="Delete this work order completely (Available in Receive & Diagnose phases only)"
+                                        title="Delete this work order completely (Available in Received & Diagnosed phases only)"
                                     >
                                         <span className="material-symbols-outlined" style={{ fontSize: '18px' }}>delete</span>
                                         <span>Delete Order</span>
                                     </button>
                                 )}
 
-                                {/* Edit Schedule / Bay Assignment Button */}
-                                {(order.status === 'scheduled' || order.bay_assigned || order.scheduled_start || order.appointment) && (
+                                {/* Edit Schedule / Bay Assignment Button (hidden on completed/cancelled orders) */}
+                                {!isOrderLocked && (order.status === 'scheduled' || order.bay_assigned || order.scheduled_start || order.appointment) && (
                                     <button
                                         type="button"
                                         onClick={handleOpenEditSchedule}
@@ -800,7 +906,7 @@ export default function WorkOrderDetails() {
                                     </button>
                                 )}
 
-                                {order.status !== 'ready' && order.status !== 'completed' && (
+                                {['in_progress', 'quality_check'].includes(order.status) && (
                                     <button
                                         type="button"
                                         className="primary-btn"
@@ -865,7 +971,7 @@ export default function WorkOrderDetails() {
                                     const isCompleted = currentStepIdx > -1 && currentStepIdx > idx;
                                     const isActive = currentStepIdx === idx;
                                     const isPending = currentStepIdx === -1 || currentStepIdx < idx;
-                                    const isLocked = order.status === 'completed';
+                                    const isLocked = isOrderLocked;
                                     const hasLeftLine = idx > 0;
                                     const isLineFilled = currentStepIdx > -1 && currentStepIdx >= idx;
 
@@ -944,32 +1050,26 @@ export default function WorkOrderDetails() {
                                 <article className="info-card">
                                     <div className="card-header-row">
                                         <h3>Parts & Labor (Bill of Materials)</h3>
-                                        <div className="header-btn-group">
-                                            <button
-                                                type="button"
-                                                className="secondary-btn-sm"
-                                                onClick={() => {
-                                                    setItemType('part');
-                                                    fetchInventoryForPicker();
-                                                    setIsAddItemModalOpen(true);
-                                                }}
-                                            >
-                                                <span className="material-symbols-outlined">add</span>
-                                                <span>Add Part</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                className="secondary-btn-sm"
-                                                onClick={() => {
-                                                    setItemType('labor');
-                                                    fetchInventoryForPicker();
-                                                    setIsAddItemModalOpen(true);
-                                                }}
-                                            >
-                                                <span className="material-symbols-outlined">handyman</span>
-                                                <span>Add Labor</span>
-                                            </button>
-                                        </div>
+                                        {!isOrderLocked && (
+                                            <div className="header-btn-group">
+                                                <button
+                                                    type="button"
+                                                    className="secondary-btn-sm"
+                                                    onClick={() => openAddItemModal('part')}
+                                                >
+                                                    <span className="material-symbols-outlined">add</span>
+                                                    <span>Add Part</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="secondary-btn-sm"
+                                                    onClick={() => openAddItemModal('labor')}
+                                                >
+                                                    <span className="material-symbols-outlined">handyman</span>
+                                                    <span>Add Labor</span>
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
 
                                     <div className="table-responsive">
@@ -1000,7 +1100,7 @@ export default function WorkOrderDetails() {
                                                                         item.item_type === 'part' ? 'tag-part' : 'tag-labor'
                                                                     }`}
                                                                 >
-                                                                    {item.item_type.toUpperCase()}
+                                                                    {(item.item_type || 'part').toUpperCase()}
                                                                 </span>
                                                             </td>
                                                             <td>
@@ -1010,23 +1110,25 @@ export default function WorkOrderDetails() {
                                                                 )}
                                                             </td>
                                                             <td className="text-right font-mono">
-                                                                {parseFloat(item.quantity_or_hours).toFixed(1)}
+                                                                {(parseFloat(item.quantity_or_hours) || 0).toFixed(1)}
                                                             </td>
                                                             <td className="text-right font-mono">
                                                                 {formatCurrency(item.unit_price)}
                                                             </td>
                                                             <td className="text-right font-mono highlight">
-                                                                {formatCurrency(item.total_price || (item.quantity_or_hours * item.unit_price) || 0)}
+                                                                {formatCurrency(item.total_price || ((Number(item.quantity_or_hours) || 0) * (Number(item.unit_price) || 0)) || 0)}
                                                             </td>
                                                             <td className="text-right">
-                                                                <button
-                                                                    type="button"
-                                                                    className="delete-item-icon-btn"
-                                                                    title="Remove Line Item from Work Order"
-                                                                    onClick={() => setDeleteItemTarget(item)}
-                                                                >
-                                                                    <span className="material-symbols-outlined">delete</span>
-                                                                </button>
+                                                                {!isOrderLocked && (
+                                                                    <button
+                                                                        type="button"
+                                                                        className="delete-item-icon-btn"
+                                                                        title="Remove Line Item from Work Order"
+                                                                        onClick={() => setDeleteItemTarget(item)}
+                                                                    >
+                                                                        <span className="material-symbols-outlined">delete</span>
+                                                                    </button>
+                                                                )}
                                                             </td>
                                                         </tr>
                                                     ))
@@ -1191,18 +1293,20 @@ export default function WorkOrderDetails() {
                                         )}
                                     </div>
 
-                                    <form onSubmit={handleAddNote} className="note-form">
-                                        <input
-                                            type="text"
-                                            placeholder="Add internal note to audit trail..."
-                                            value={noteText}
-                                            onChange={(e) => setNoteText(e.target.value)}
-                                            disabled={isSubmittingNote}
-                                        />
-                                        <button type="submit" aria-label="Send note" disabled={isSubmittingNote}>
-                                            <span className="material-symbols-outlined">send</span>
-                                        </button>
-                                    </form>
+                                    {!isOrderLocked && (
+                                        <form onSubmit={handleAddNote} className="note-form">
+                                            <input
+                                                type="text"
+                                                placeholder="Add internal note to audit trail..."
+                                                value={noteText}
+                                                onChange={(e) => setNoteText(e.target.value)}
+                                                disabled={isSubmittingNote}
+                                            />
+                                            <button type="submit" aria-label="Send note" disabled={isSubmittingNote}>
+                                                <span className="material-symbols-outlined">send</span>
+                                            </button>
+                                        </form>
+                                    )}
                                 </article>
                             </div>
                         </div>
@@ -1281,12 +1385,25 @@ export default function WorkOrderDetails() {
                         tax_percentage: taxPercentage,
                         tax_amount: total * (taxPercentage / 100),
                         total_amount: total * (1 + (taxPercentage / 100)),
-                        date_issued: new Date().toISOString().split('T')[0],
+                        date_issued: toLocalDateString(),
                     }}
                     onClose={() => setIsInvoiceModalOpen(false)}
                     onInvoiceUpdated={(updated) => {
+                        const prevTax = invoiceData?.tax_percentage;
+                        const prevVat = invoiceData?.customer_vat;
                         setInvoiceData(updated);
-                        showNotification(`Invoice tax rate saved: ${updated.tax_percentage}%`, 'success');
+                        if (updated?.tax_percentage !== undefined && updated.tax_percentage !== prevTax) {
+                            showNotification(`Invoice tax rate saved: ${updated.tax_percentage}%`, 'success');
+                        } else if (updated?.customer_vat !== prevVat) {
+                            showNotification(
+                                updated?.customer_vat
+                                    ? `Customer VAT saved: ${updated.customer_vat}`
+                                    : 'Customer VAT cleared from invoice',
+                                'success'
+                            );
+                        } else {
+                            showNotification('Invoice updated successfully', 'success');
+                        }
                     }}
                 />
             )}
@@ -1305,7 +1422,7 @@ export default function WorkOrderDetails() {
                             <button
                                 type="button"
                                 className="modal-close-icon"
-                                onClick={() => setIsAddItemModalOpen(false)}
+                                onClick={closeAddItemModal}
                             >
                                 <span className="material-symbols-outlined">close</span>
                             </button>
@@ -1402,7 +1519,7 @@ export default function WorkOrderDetails() {
                                 <button
                                     type="button"
                                     className="modal-cancel-btn"
-                                    onClick={() => setIsAddItemModalOpen(false)}
+                                    onClick={closeAddItemModal}
                                 >
                                     Cancel
                                 </button>
@@ -1641,13 +1758,13 @@ export default function WorkOrderDetails() {
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                                 <span
                                     className={`type-tag ${
-                                        deleteItemTarget.item_type === 'part' ? 'tag-part' : 'tag-labor'
+                                        (deleteItemTarget.item_type || 'part') === 'part' ? 'tag-part' : 'tag-labor'
                                     }`}
                                 >
-                                    {deleteItemTarget.item_type.toUpperCase()}
+                                    {(deleteItemTarget.item_type || 'part').toUpperCase()}
                                 </span>
                                 <span style={{ fontFamily: 'monospace', color: 'var(--accent-yellow)', fontWeight: 700, fontSize: '15px' }}>
-                                    {formatCurrency(deleteItemTarget.total_price || (deleteItemTarget.quantity_or_hours * deleteItemTarget.unit_price) || 0)}
+                                    {formatCurrency(deleteItemTarget.total_price || ((Number(deleteItemTarget.quantity_or_hours) || 0) * (Number(deleteItemTarget.unit_price) || 0)) || 0)}
                                 </span>
                             </div>
                             <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-main, #f0f4f1)', marginBottom: '4px' }}>
@@ -1659,7 +1776,7 @@ export default function WorkOrderDetails() {
                                 </div>
                             )}
                             <div style={{ fontSize: '12px', color: 'var(--text-muted)', display: 'flex', gap: '16px', marginTop: '6px' }}>
-                                <span>Quantity / Hours: <strong style={{ color: '#fff' }}>{parseFloat(deleteItemTarget.quantity_or_hours).toFixed(2)}</strong></span>
+                                <span>Quantity / Hours: <strong style={{ color: '#fff' }}>{(parseFloat(deleteItemTarget.quantity_or_hours) || 0).toFixed(2)}</strong></span>
                                 <span>Rate: <strong style={{ color: '#fff' }}>{formatCurrency(deleteItemTarget.unit_price)}</strong></span>
                             </div>
                         </div>
@@ -1934,7 +2051,7 @@ export default function WorkOrderDetails() {
                                     <option value="">Unassigned</option>
                                     {staffList.map((s) => (
                                         <option key={s.staff_id} value={s.staff_id}>
-                                            {s.full_name} ({s.role})
+                                            {s.name || s.full_name || 'Technician'} ({s.role || 'Staff'})
                                         </option>
                                     ))}
                                 </select>
