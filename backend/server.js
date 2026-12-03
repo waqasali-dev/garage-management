@@ -32,6 +32,7 @@ import baysRoutes from "./routes/bays.routes.js";
 import appointmentsRoutes from "./routes/appointments.routes.js";
 import { migrateSettingsAndTax } from "./migrate_settings.js";
 import { runAppointmentMigration } from "./migrate_appointments.js";
+import { migrateWorkingHours } from "./migrate_working_hours.js";
 import { runVehicleTypeMigration } from "./migrate_vehicle_type.js";
 import { runInventoryBatchesMigration } from "./migrate_inventory_batches.js";
 import { startScheduleCleanupJob } from "./services/scheduleCleanup.js";
@@ -179,23 +180,25 @@ app.use("/api/admin/users", usersRoutes);
 // ==========================================
 app.use(errorHandler);
 
+async function runStartupMigrations() {
+    const steps = [
+        ["settings", migrateSettingsAndTax],
+        ["appointments", runAppointmentMigration],
+        ["working_hours", migrateWorkingHours],
+        ["vehicle_type", runVehicleTypeMigration],
+        ["inventory_batches", runInventoryBatchesMigration],
+    ];
+    for (const [label, fn] of steps) {
+        try {
+            await fn();
+        } catch (err) {
+            console.warn(`⚠️ Automatic ${label} migration notice:`, err.message);
+        }
+    }
+    startScheduleCleanupJob();
+}
+
 app.listen(port, "0.0.0.0", () => {
     console.log(`🚀 Precision Garage API Server running on port ${port}`);
-    migrateSettingsAndTax().catch((err) => {
-        console.warn("⚠️ Automatic settings migration notice:", err.message);
-    });
-    runAppointmentMigration()
-        .then(() => {
-            startScheduleCleanupJob();
-        })
-        .catch((err) => {
-            console.warn("⚠️ Automatic appointment migration notice:", err.message);
-            startScheduleCleanupJob();
-        });
-    runVehicleTypeMigration().catch((err) => {
-        console.warn("⚠️ Automatic vehicle type migration notice:", err.message);
-    });
-    runInventoryBatchesMigration().catch((err) => {
-        console.warn("⚠️ Automatic inventory batches migration notice:", err.message);
-    });
+    runStartupMigrations();
 });

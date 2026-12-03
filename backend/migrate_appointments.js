@@ -77,11 +77,7 @@ export async function runAppointmentMigration() {
                 ('B1', 'Bay 1 - Heavy Repair', 'heavy_repair', '08:00:00', '18:00:00', 60, TRUE),
                 ('B2', 'Bay 2 - Diagnostics & Electrical', 'diagnostics', '08:00:00', '18:00:00', 60, TRUE),
                 ('B3', 'Bay 3 - Express Lube & Tires', 'express', '08:00:00', '18:00:00', 30, TRUE)
-            ON CONFLICT (bay_id) DO UPDATE 
-            SET bay_name = EXCLUDED.bay_name,
-                bay_type = EXCLUDED.bay_type,
-                opening_time = EXCLUDED.opening_time,
-                closing_time = EXCLUDED.closing_time;
+            ON CONFLICT (bay_id) DO NOTHING;
         `);
 
         await client.query("COMMIT");
