@@ -25,7 +25,7 @@ router.get(["/", "/vehicles"], async (req, res) => {
     // Car owners are strictly restricted to their own vehicle records
     let effectiveOwnerId = owner_id;
     if (isOwner) {
-        effectiveOwnerId = req.user.owner_id || owner_id;
+        effectiveOwnerId = req.user?.owner_id;
         if (!effectiveOwnerId) {
             return res.status(403).json({ error: "Access denied: Owner ID not associated with account." });
         }
@@ -219,7 +219,7 @@ router.get("/vin/:vin/history", async (req, res) => {
     try {
         const cached = await getCache(cacheKey);
         if (cached) {
-            if (isOwner && cached.vehicle?.owner_id !== req.user.owner_id) {
+            if (isOwner && (!req.user?.owner_id || cached.vehicle?.owner_id !== req.user.owner_id)) {
                 return res.status(403).json({ error: "Access denied. You do not own this vehicle." });
             }
             return res.json({ success: true, source: "redis", data: cached });
@@ -248,7 +248,7 @@ router.get("/vin/:vin/history", async (req, res) => {
         const vehicle = vehicleResult.rows[0];
 
         // Restrict car owners to only their own vehicle service histories
-        if (isOwner && vehicle.owner_id !== req.user.owner_id) {
+        if (isOwner && (!req.user?.owner_id || vehicle.owner_id !== req.user.owner_id)) {
             return res.status(403).json({ error: "Access denied. You do not own this vehicle." });
         }
 

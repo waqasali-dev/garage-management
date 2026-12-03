@@ -264,8 +264,12 @@ export const handleGetWorkOrdersList = async (req, res) => {
         console.warn("Notice: pre-fetch work orders cleanup skipped:", cleanupErr.message);
     }
 
-    const isOwner = req.user?.role === "car_owner" || req.user?.role === "owner";
-    const ownerScopeId = isOwner ? req.user?.owner_id : null;
+    const requesterRole = (req.user?.role || "").toLowerCase();
+    const isOwner = requesterRole === "car_owner" || requesterRole === "owner";
+    if (isOwner && !req.user?.owner_id) {
+        return res.status(403).json({ error: "Access denied. Owner account ID not identified.", code: "FORBIDDEN_OWNER" });
+    }
+    const ownerScopeId = isOwner ? req.user.owner_id : null;
     const cacheKey = `garage:cache:workorders:list:${ownerScopeId || "all"}`;
 
     try {

@@ -1,6 +1,6 @@
 import express from "express";
 import pool from "../db.js";
-import { getCache, setCache, deleteCachePattern } from "../redis.js";
+import { getCache, setCache, deleteCache, deleteCachePattern } from "../redis.js";
 import { authenticateToken, requireRole } from "../middleware/auth.js";
 
 const router = express.Router();
@@ -148,11 +148,11 @@ router.get("/list", requireRole(["admin", "staff"]), async (req, res) => {
 });
 
 // GET /api/staff/:id/profile or GET /api/staff/:id - Comprehensive employee profile, managed cars, and records
-router.get("/:id/profile", async (req, res) => {
+router.get("/:id/profile", requireRole(["admin", "staff"]), async (req, res) => {
     return handleGetStaffProfile(req, res);
 });
 
-router.get("/:id", async (req, res) => {
+router.get("/:id", requireRole(["admin", "staff"]), async (req, res) => {
     return handleGetStaffProfile(req, res);
 });
 
@@ -163,7 +163,7 @@ async function handleGetStaffProfile(req, res) {
         return res.status(400).json({ error: "Invalid staff ID" });
     }
 
-    if (req.user?.role === "staff" && req.user?.staff_id !== cleanId) {
+    if ((req.user?.role || "").toLowerCase() === "staff" && req.user?.staff_id !== cleanId) {
         return res.status(403).json({ error: "Access denied. You may only view your own staff profile.", code: "FORBIDDEN_STAFF_PROFILE" });
     }
 
@@ -503,12 +503,15 @@ router.patch("/:id/status", requireRole(["admin"]), async (req, res) => {
             return res.status(404).json({ error: "Staff member not found" });
         }
 
-        // Also sync linked user account
-        await pool.query(
-            "UPDATE users SET is_active = $1, updated_at = CURRENT_TIMESTAMP WHERE staff_id = $2;",
+        // Also sync linked user account and evict active-session cache
+        const userSyncRes = await pool.query(
+            "UPDATE users SET is_active = $1, updated_at = CURRENT_TIMESTAMP WHERE staff_id = $2 RETURNING user_id;",
             [Boolean(is_active), id]
         );
 
+        for (const u of userSyncRes.rows) {
+            await deleteCache(`garage:user_active:${u.user_id}`);
+        }
         await deleteCachePattern("garage:cache:staff:*");
         await deleteCachePattern("garage:cache:users:*");
         await deleteCachePattern("garage:cache:schedules:*");
@@ -535,8 +538,8 @@ router.delete("/:id", requireRole(["admin"]), async (req, res) => {
         await client.query("UPDATE work_order_data SET assigned_staff_id = NULL WHERE assigned_staff_id = $1;", [id]);
         await client.query("UPDATE scheduled_tasks SET assigned_staff_id = NULL WHERE assigned_staff_id = $1;", [id]);
 
-        // Delete linked user
-        await client.query("DELETE FROM users WHERE staff_id = $1;", [id]);
+        // Delete linked user and capture user_id for cache eviction
+        const deletedUsersRes = await client.query("DELETE FROM users WHERE staff_id = $1 RETURNING user_id;", [id]);
 
         // Delete staff record
         const result = await client.query("DELETE FROM staff_data WHERE staff_id = $1 RETURNING *;", [id]);
@@ -548,6 +551,9 @@ router.delete("/:id", requireRole(["admin"]), async (req, res) => {
 
         await client.query("COMMIT");
 
+        for (const u of deletedUsersRes.rows) {
+            await deleteCache(`garage:user_active:${u.user_id}`);
+        }
         await deleteCachePattern("garage:cache:staff:*");
         await deleteCachePattern("garage:cache:users:*");
         await deleteCachePattern("garage:cache:schedules:*");

@@ -581,8 +581,13 @@ router.post("/customer-book", async (req, res) => {
         }
 
         const vehicle = vehRes.rows[0];
-        const isOwner = req.user?.role === "car_owner" || req.user?.role === "owner";
-        const effectiveOwnerId = isOwner && req.user?.owner_id ? req.user.owner_id : (owner_id || vehicle.owner_id);
+        const requesterRole = (req.user?.role || "").toLowerCase();
+        const isOwner = requesterRole === "car_owner" || requesterRole === "owner";
+        if (isOwner && !req.user?.owner_id) {
+            await client.query("ROLLBACK");
+            return res.status(403).json({ error: "Access denied. Owner account ID not identified.", code: "FORBIDDEN_OWNER" });
+        }
+        const effectiveOwnerId = isOwner ? req.user.owner_id : (owner_id || vehicle.owner_id);
 
         if (isOwner && vehicle.owner_id !== effectiveOwnerId) {
             await client.query("ROLLBACK");

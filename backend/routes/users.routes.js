@@ -78,7 +78,7 @@ router.get("/", authenticateToken, requireRole(["admin"]), async (req, res) => {
 
 // POST /api/admin/create-user
 export const handleCreateUser = async (req, res) => {
-    // Verify Admin authentication unless system is empty (bootstrap mode)
+    // Verify Admin authentication unless system is empty (bootstrap mode) — fail closed on DB errors
     try {
         const userCountRes = await pool.query("SELECT COUNT(*) as count FROM users;");
         const userCount = parseInt(userCountRes.rows[0]?.count, 10) || 0;
@@ -90,17 +90,28 @@ export const handleCreateUser = async (req, res) => {
                 return res.status(401).json({ error: "Admin authentication required to create users.", code: "AUTH_REQUIRED" });
             }
 
+            let decoded;
             try {
-                const decoded = jwt.verify(token, JWT_SECRET);
-                if (decoded.role !== "admin") {
-                    return res.status(403).json({ error: "Access denied. Only administrators can manage users.", code: "FORBIDDEN_ROLE" });
-                }
+                decoded = jwt.verify(token, JWT_SECRET);
             } catch (err) {
                 return res.status(401).json({ error: "Invalid or expired admin authorization token.", code: "AUTH_TOKEN_INVALID" });
             }
+
+            const callerRes = await pool.query(
+                "SELECT role, is_active FROM users WHERE user_id = $1;",
+                [decoded.user_id]
+            );
+            const caller = callerRes.rows[0];
+            if (!caller || !caller.is_active) {
+                return res.status(401).json({ error: "Admin account is inactive or no longer exists.", code: "AUTH_ACCOUNT_DEACTIVATED" });
+            }
+            if ((caller.role || "").toLowerCase() !== "admin") {
+                return res.status(403).json({ error: "Access denied. Only administrators can manage users.", code: "FORBIDDEN_ROLE" });
+            }
         }
     } catch (countErr) {
-        console.warn("Notice: user count check error:", countErr.message);
+        console.error("Failed to verify authorization for user creation:", countErr);
+        return res.status(500).json({ error: "Authorization check failed. Cannot create user.", details: countErr.message });
     }
 
     const client = await pool.connect();
@@ -121,7 +132,7 @@ export const handleCreateUser = async (req, res) => {
             owner_name,
             owner_phone,
             owner_address,
-            owner_is_vip = false,
+            owner_is_vip,
             vat_number,
             owner_vat,
         } = req.body;
@@ -219,7 +230,7 @@ export const handleCreateUser = async (req, res) => {
                     });
                 }
 
-                if (owner_name || owner_phone || targetEmail || owner_address || cleanOwnerVat !== undefined) {
+                if (owner_name || owner_phone || targetEmail || owner_address || owner_is_vip !== undefined || cleanOwnerVat !== undefined) {
                     await client.query(
                         `UPDATE car_owners
                          SET
@@ -358,9 +369,13 @@ router.patch("/:id/status", authenticateToken, requireRole(["admin"]), async (re
             return res.status(400).json({ error: "Invalid user ID" });
         }
 
+        if (typeof is_active !== "boolean") {
+            return res.status(400).json({ error: "Boolean field 'is_active' is required." });
+        }
+
         const result = await pool.query(
             "UPDATE users SET is_active = $1, updated_at = CURRENT_TIMESTAMP WHERE user_id = $2 RETURNING user_id, email, role, staff_id, owner_id, is_active, updated_at;",
-            [Boolean(is_active), userId]
+            [is_active, userId]
         );
 
         if (result.rows.length === 0) {
