@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import PrintIcon from '@mui/icons-material/Print';
 import CloseIcon from '@mui/icons-material/Close';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
@@ -11,20 +11,20 @@ import VehicleVisual from './VehicleVisual';
 import './css/TaxInvoiceModal.css';
 
 export default function TaxInvoiceModal({ invoice, onClose, onInvoiceUpdated }) {
-    const { isOwner } = useAuth();
-    const { currency, taxPercentage: defaultTaxRate } = useCurrency();
+    const { isAdmin } = useAuth();
+    const { currency, taxPercentage: defaultTaxRate, workshopName } = useCurrency();
     const [copied, setCopied] = useState(false);
 
     // Initial tax rate resolution from invoice or global settings (default 5%)
     const getInitialTax = () => {
         if (invoice?.tax_percentage !== undefined && invoice?.tax_percentage !== null) {
-            return parseFloat(invoice.tax_percentage);
+            return String(parseFloat(invoice.tax_percentage));
         }
-        return defaultTaxRate !== undefined ? defaultTaxRate : 5;
+        return String(defaultTaxRate !== undefined ? defaultTaxRate : 5);
     };
 
     const [taxPercentage, setTaxPercentage] = useState(getInitialTax);
-    const [savedTaxPercentage, setSavedTaxPercentage] = useState(getInitialTax);
+    const [savedTaxPercentage, setSavedTaxPercentage] = useState(() => parseFloat(getInitialTax()) || 0);
     const [isSavingTax, setIsSavingTax] = useState(false);
     const [saveSuccessMsg, setSaveSuccessMsg] = useState('');
     const [saveErrorMsg, setSaveErrorMsg] = useState('');
@@ -36,21 +36,29 @@ export default function TaxInvoiceModal({ invoice, onClose, onInvoiceUpdated }) 
     const [isSavingVat, setIsSavingVat] = useState(false);
     const [vatSuccessMsg, setVatSuccessMsg] = useState('');
     const [vatErrorMsg, setVatErrorMsg] = useState('');
+    const prevInvoiceKeyRef = useRef(null);
 
-    // Keep state in sync whenever invoice or invoice.tax_percentage changes
+    // Keep state in sync with invoice prop, clearing feedback toasts only when switching invoices
     useEffect(() => {
         if (invoice) {
+            const invoiceKey = `${invoice.invoice_id || ''}::${invoice.work_order_id || ''}`;
+            const isDifferentInvoice = prevInvoiceKeyRef.current !== invoiceKey;
+            prevInvoiceKeyRef.current = invoiceKey;
+
             const tax = invoice.tax_percentage !== undefined && invoice.tax_percentage !== null
                 ? parseFloat(invoice.tax_percentage)
                 : (defaultTaxRate !== undefined ? defaultTaxRate : 5);
-            setTaxPercentage(tax);
+            setTaxPercentage(String(tax));
             setSavedTaxPercentage(tax);
-            setSaveSuccessMsg('');
-            setSaveErrorMsg('');
             setCustomerVat(invoice.customer_vat || '');
             setVatInput(invoice.customer_vat || '');
-            setVatSuccessMsg('');
-            setVatErrorMsg('');
+            if (isDifferentInvoice) {
+                setSaveSuccessMsg('');
+                setSaveErrorMsg('');
+                setVatSuccessMsg('');
+                setVatErrorMsg('');
+                setIsEditingVat(false);
+            }
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [invoice?.invoice_id, invoice?.work_order_id, invoice?.tax_percentage, invoice?.customer_vat, defaultTaxRate]);
@@ -91,13 +99,15 @@ export default function TaxInvoiceModal({ invoice, onClose, onInvoiceUpdated }) 
 
     // Items list resolution
     const rawItems = invoice.items || [];
+    const fallbackAmount = parseFloat(invoice.subtotal ?? invoice.total_cost ?? invoice.total_amount ?? 0);
+    const resolvedFallbackAmount = Number.isFinite(fallbackAmount) ? fallbackAmount : 0;
     const items = rawItems.length > 0 ? rawItems : [
         {
             item_id: 1,
             description: invoice.initial_observations || 'Comprehensive Vehicle Repair & Diagnostic Service',
             quantity_or_hours: 1,
-            unit_price: parseFloat(invoice.subtotal || invoice.total_cost || invoice.total_amount || 18.00),
-            total_price: parseFloat(invoice.subtotal || invoice.total_cost || invoice.total_amount || 18.00),
+            unit_price: resolvedFallbackAmount,
+            total_price: resolvedFallbackAmount,
         }
     ];
 
@@ -143,7 +153,11 @@ export default function TaxInvoiceModal({ invoice, onClose, onInvoiceUpdated }) 
     const paidAmount = isPaid ? totalInclVatSum.toFixed(currDecimals) : (0).toFixed(currDecimals);
     const outstandingAmount = isPaid ? (0).toFixed(currDecimals) : totalInclVatSum.toFixed(currDecimals);
 
-    const hasUnsavedTaxChanges = parseFloat(taxPercentage || 0) !== parseFloat(savedTaxPercentage || 0);
+    const parsedTaxInput = parseFloat(taxPercentage);
+    const hasUnsavedTaxChanges =
+        taxPercentage !== '' &&
+        Number.isFinite(parsedTaxInput) &&
+        parsedTaxInput !== parseFloat(savedTaxPercentage ?? 0);
 
     const handleSaveTaxRate = async () => {
         const targetId = invoice.invoice_id || invoice.work_order_id;
@@ -277,7 +291,7 @@ Precision Garage Workshop Management System`;
                         </div>
 
                         <div className="toolbar-actions">
-                            {!isOwner && !isPaid && hasUnsavedTaxChanges && (
+                            {isAdmin && !isPaid && hasUnsavedTaxChanges && (
                                 <button
                                     type="button"
                                     className="btn-save-invoice-top"
@@ -317,8 +331,8 @@ Precision Garage Workshop Management System`;
                         </div>
                     </div>
 
-                    {/* Bottom Strips: Tax Rate Selector & Customer VAT Option */}
-                    {!isOwner && (
+                    {/* Bottom Strips: Tax Rate Selector & Customer VAT Option (Admin only) */}
+                    {isAdmin && (
                         <div className="toolbar-sub-strips">
                             {/* Tax Rate Strip: Locked when Paid, Editable when Pending/Overdue */}
                             {isPaid ? (
@@ -373,10 +387,7 @@ Precision Garage Workshop Management System`;
                                                 step="0.5"
                                                 className="tax-num-field font-mono"
                                                 value={taxPercentage}
-                                                onChange={(e) => {
-                                                    const val = e.target.value;
-                                                    setTaxPercentage(val === '' ? '' : Math.max(0, parseFloat(val) || 0));
-                                                }}
+                                                onChange={(e) => setTaxPercentage(e.target.value)}
                                                 title="Custom VAT percentage"
                                                 placeholder="5"
                                             />
@@ -517,14 +528,14 @@ Precision Garage Workshop Management System`;
                     <header className="invoice-doc-header">
                         {/* Brand Logo Box Left */}
                         <div className="invoice-brand-box">
-                            <span className="brand-main-txt">ProDrive</span>
+                            <span className="brand-main-txt">{workshopName || 'Precision Garage'}</span>
                             <span className="brand-sub-txt">Auto Care</span>
                         </div>
 
                         {/* Company Details Center */}
                         <div className="invoice-center-info">
                             <h1 className="invoice-company-title">
-                                Pro<span>Service</span> SPC
+                                {workshopName || 'Precision Garage'}
                             </h1>
                             <p className="invoice-company-details">
                                 Phone # 9966 9403
@@ -679,7 +690,7 @@ Precision Garage Workshop Management System`;
                         {/* Acknowledgment Center */}
                         <div className="sig-box-center">
                             <div className="sig-ack-title">ACKNOWLEDGMENT</div>
-                            <div className="sig-sub-label">ProDrive Auto Care</div>
+                            <div className="sig-sub-label">{workshopName || 'Precision Garage'}</div>
                         </div>
 
                         {/* Physical Seal & Sign Placeholder Right */}

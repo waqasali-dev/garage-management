@@ -16,7 +16,7 @@ export default function PartPriceGraphModal({
     onRestockRequested,
     valuationMethod = 'fifo',
 }) {
-    const { formatCurrency } = useCurrency();
+    const { currency, formatCurrency } = useCurrency();
     const [details, setDetails] = useState(null);
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -74,7 +74,9 @@ export default function PartPriceGraphModal({
         let points = [...rawPoints];
         if (points.length === 1) {
             const p = points[0];
-            const prevDate = new Date(new Date(p.date).getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+            const parsedDate = p.date ? new Date(p.date) : new Date();
+            const safeMs = Number.isNaN(parsedDate.getTime()) ? Date.now() : parsedDate.getTime();
+            const prevDate = new Date(safeMs - 7 * 24 * 60 * 60 * 1000).toISOString();
             points = [
                 {
                     ...p,
@@ -166,18 +168,17 @@ export default function PartPriceGraphModal({
     const batches = details?.batches || [];
     const activeMethod = details?.valuation_method || valuationMethod || 'fifo';
 
-    // Find the next batch that will sell
+    // Find the next batch that will sell (disabled under 'normal' fixed catalog pricing)
     const nextBatchId = (() => {
-        if (!batches || batches.length === 0) return null;
+        if (!batches || batches.length === 0 || activeMethod === 'normal') return null;
         if (activeMethod === 'lifo') {
             const found = batches.find((b) => b.quantity_remaining > 0);
             return found ? found.batch_id : null;
-        } else {
-            // FIFO: reverse (oldest first)
-            const asc = [...batches].reverse();
-            const found = asc.find((b) => b.quantity_remaining > 0);
-            return found ? found.batch_id : null;
         }
+        // FIFO: reverse (oldest first)
+        const asc = [...batches].reverse();
+        const found = asc.find((b) => b.quantity_remaining > 0);
+        return found ? found.batch_id : null;
     })();
 
     return (
@@ -240,7 +241,9 @@ export default function PartPriceGraphModal({
                                         {formatCurrency(stats?.next_selling_price ?? part?.selling_price)}
                                     </span>
                                     <span className="part-stat-sub">
-                                        ⚡ Next unit sold via {activeMethod.toUpperCase()}
+                                        {activeMethod === 'normal'
+                                            ? 'Fixed catalog rate (NORMAL)'
+                                            : `⚡ Next unit sold via ${activeMethod.toUpperCase()}`}
                                     </span>
                                 </div>
 
@@ -334,6 +337,7 @@ export default function PartPriceGraphModal({
                                         <svg
                                             viewBox={`0 0 ${graphData.width} ${graphData.height}`}
                                             className="price-history-svg"
+                                            onMouseLeave={() => setHoveredNode(null)}
                                         >
                                             <defs>
                                                 {/* Selling Price Gradient */}
@@ -368,7 +372,10 @@ export default function PartPriceGraphModal({
                                                         fontFamily="'JetBrains Mono', monospace"
                                                         textAnchor="end"
                                                     >
-                                                        {formatCurrency(Math.round(tick.val), { decimals: 0 })}
+                                                        {formatCurrency(
+                                                            graphData.maxVal - graphData.minVal < 10 ? tick.val : Math.round(tick.val),
+                                                            { decimals: graphData.maxVal - graphData.minVal < 10 ? (currency?.decimals ?? 2) : 0 }
+                                                        )}
                                                     </text>
                                                 </g>
                                             ))}
@@ -431,6 +438,7 @@ export default function PartPriceGraphModal({
                                                                 strokeWidth="2"
                                                                 style={{ cursor: 'pointer' }}
                                                                 onMouseEnter={() => setHoveredNode(pt)}
+                                                                onMouseLeave={() => setHoveredNode(null)}
                                                             />
                                                         )}
 
@@ -445,6 +453,7 @@ export default function PartPriceGraphModal({
                                                                 strokeWidth="2"
                                                                 style={{ cursor: 'pointer' }}
                                                                 onMouseEnter={() => setHoveredNode(pt)}
+                                                                onMouseLeave={() => setHoveredNode(null)}
                                                             />
                                                         )}
                                                     </g>
@@ -541,11 +550,18 @@ export default function PartPriceGraphModal({
                                                                 {b.batch_number}
                                                             </td>
                                                             <td className="text-muted font-mono" style={{ fontSize: '11.5px' }}>
-                                                                {new Date(b.received_date || b.created_at).toLocaleDateString('en-US', {
-                                                                    month: 'short',
-                                                                    day: 'numeric',
-                                                                    year: 'numeric',
-                                                                })}
+                                                                {(() => {
+                                                                    const raw = b.received_date || b.created_at;
+                                                                    if (!raw) return '--';
+                                                                    const d = new Date(raw);
+                                                                    return Number.isNaN(d.getTime())
+                                                                        ? '--'
+                                                                        : d.toLocaleDateString('en-US', {
+                                                                              month: 'short',
+                                                                              day: 'numeric',
+                                                                              year: 'numeric',
+                                                                          });
+                                                                })()}
                                                             </td>
                                                             <td className="text-right font-mono">
                                                                 <span style={{ fontWeight: 700, color: b.quantity_remaining > 0 ? '#ffffff' : '#64748b' }}>

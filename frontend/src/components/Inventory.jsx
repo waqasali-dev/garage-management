@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import Sidebar from './Sidebar';
 import StyledLoading from './StyledLoading';
 import PartPriceGraphModal from './PartPriceGraphModal';
@@ -85,11 +85,31 @@ export default function Inventory() {
 
     // Toast Notification
     const [notification, setNotification] = useState(null);
+    const notificationTimerRef = useRef(null);
+
+    useEffect(() => {
+        return () => {
+            if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        };
+    }, []);
 
     const showNotification = (msg, type = 'success') => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
         setNotification({ msg, type });
-        setTimeout(() => setNotification(null), 4500);
+        notificationTimerRef.current = setTimeout(() => setNotification(null), 4500);
     };
+
+    const parsedDecimals = Number(currency?.decimals);
+    const currDecimals = Number.isInteger(parsedDecimals) ? Math.max(0, Math.min(4, parsedDecimals)) : 2;
+    const priceStep = currDecimals === 0 ? '1' : `0.${'0'.repeat(currDecimals - 1)}1`;
+
+    const editCategoryOptions = useMemo(() => {
+        const list = [...DEFAULT_CATEGORIES];
+        if (editFormData.category && !list.includes(editFormData.category)) {
+            list.unshift(editFormData.category);
+        }
+        return list;
+    }, [editFormData.category]);
 
     // Fetch live inventory data from PostgreSQL via backend API
     const loadInventoryData = async () => {
@@ -166,11 +186,17 @@ export default function Inventory() {
 
     const handleAddPart = async (e) => {
         e.preventDefault();
+        if (!isAdmin) return;
 
         if (!formData.sku.trim() || !formData.part_name.trim()) {
             showNotification('SKU and Part Name are required.', 'error');
             return;
         }
+
+        const parsedStock = parseInt(formData.stock_quantity, 10);
+        const parsedThreshold = parseInt(formData.reorder_threshold, 10);
+        const parsedCost = parseFloat(formData.unit_cost);
+        const parsedPrice = parseFloat(formData.selling_price);
 
         setIsSubmitting(true);
         try {
@@ -181,10 +207,10 @@ export default function Inventory() {
                     sku: formData.sku.trim(),
                     part_name: formData.part_name.trim(),
                     category: formData.category,
-                    stock_quantity: parseInt(formData.stock_quantity, 10) || 0,
-                    reorder_threshold: parseInt(formData.reorder_threshold, 10) || 5,
-                    unit_cost: parseFloat(formData.unit_cost) || 0.0,
-                    selling_price: parseFloat(formData.selling_price) || 0.0,
+                    stock_quantity: Number.isInteger(parsedStock) && parsedStock >= 0 ? parsedStock : 0,
+                    reorder_threshold: Number.isInteger(parsedThreshold) && parsedThreshold >= 0 ? parsedThreshold : 5,
+                    unit_cost: Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : 0.0,
+                    selling_price: Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : 0.0,
                 }),
             });
 
@@ -259,12 +285,12 @@ export default function Inventory() {
         setEditTarget(item);
         setEditFormData({
             sku: item.sku || '',
-            part_name: item.name || item.part_name || '',
+            part_name: item.part_name || item.name || '',
             category: item.category || 'General Hardware',
-            stock_quantity: String(item.stock ?? item.stock_quantity ?? 0),
+            stock_quantity: String(item.stock_quantity ?? item.stock ?? 0),
             reorder_threshold: String(item.reorder_threshold ?? 5),
-            unit_cost: String(item.unit_cost ?? '0.00'),
-            selling_price: String(item.selling_price ?? '0.00'),
+            unit_cost: String(item.base_unit_cost ?? item.unit_cost ?? '0.00'),
+            selling_price: String(item.base_selling_price ?? item.selling_price ?? '0.00'),
         });
         setIsEditModalOpen(true);
     };
@@ -327,7 +353,7 @@ export default function Inventory() {
         return items.filter((item) => {
             return (
                 (item.sku || '').toLowerCase().includes(search) ||
-                (item.name || '').toLowerCase().includes(search) ||
+                (item.part_name || item.name || '').toLowerCase().includes(search) ||
                 (item.category || '').toLowerCase().includes(search)
             );
         });
@@ -476,9 +502,9 @@ export default function Inventory() {
                                     <h3 className="toolbar-title">Parts Inventory</h3>
                                     <div
                                         className="valuation-toolbar-badge"
-                                        title="Click to view or change Valuation Strategy (FIFO / LIFO / Normal) in Settings"
-                                        onClick={openSettingsModal}
-                                        style={{ cursor: 'pointer' }}
+                                        title={isAdmin ? 'Click to view or change Valuation Strategy (FIFO / LIFO / Normal) in Settings' : `Active Valuation Strategy: ${(valuationMethod || 'fifo').toUpperCase()}`}
+                                        onClick={isAdmin ? openSettingsModal : undefined}
+                                        style={{ cursor: isAdmin ? 'pointer' : 'default' }}
                                     >
                                         <span className="material-symbols-outlined" style={{ fontSize: '15px', color: '#ffd85f' }}>
                                             {valuationMethod === 'fifo' ? 'trending_up' : valuationMethod === 'lifo' ? 'layers' : 'tune'}
@@ -557,7 +583,7 @@ export default function Inventory() {
                                                         onClick={() => handleOpenDetails(item)}
                                                         title="Click to view batches & price history graph"
                                                     >
-                                                        {item.name}
+                                                        {item.part_name || item.name}
                                                     </td>
                                                     <td className="text-muted">{item.category}</td>
                                                     <td
@@ -568,7 +594,7 @@ export default function Inventory() {
                                                                     : ''
                                                             }`}
                                                     >
-                                                        {item.stock}
+                                                        {item.stock_quantity ?? item.stock ?? 0}
                                                     </td>
                                                     <td className="text-right font-mono text-muted">
                                                         {item.unit_cost !== undefined ? formatCurrency(item.unit_cost) : item.unitCost}
@@ -756,7 +782,7 @@ export default function Inventory() {
                                     <label htmlFor="unit_cost">Unit Cost ({currency?.code || currency?.symbol || '$'}) *</label>
                                     <input
                                         type="number"
-                                        step="0.01"
+                                        step={priceStep}
                                         min="0"
                                         id="unit_cost"
                                         name="unit_cost"
@@ -772,7 +798,7 @@ export default function Inventory() {
                                     <label htmlFor="selling_price">Selling Price ({currency?.code || currency?.symbol || '$'}) *</label>
                                     <input
                                         type="number"
-                                        step="0.01"
+                                        step={priceStep}
                                         min="0"
                                         id="selling_price"
                                         name="selling_price"
@@ -819,12 +845,12 @@ export default function Inventory() {
                         <div className="restock-summary-box">
                             <div className="restock-part-info">
                                 <span className="restock-sku font-mono">{restockTarget.sku}</span>
-                                <span className="restock-name">{restockTarget.name}</span>
+                                <span className="restock-name">{restockTarget.part_name || restockTarget.name}</span>
                                 <span className="restock-category text-muted">Category: {restockTarget.category}</span>
                             </div>
                             <div className="restock-current-badge">
                                 <span className="badge-label">CURRENT STOCK</span>
-                                <span className="badge-val font-mono">{restockTarget.stock} units</span>
+                                <span className="badge-val font-mono">{restockTarget.stock_quantity ?? restockTarget.stock ?? 0} units</span>
                             </div>
                         </div>
 
@@ -885,7 +911,7 @@ export default function Inventory() {
                                     <input
                                         type="number"
                                         id="restock_cost"
-                                        step="0.01"
+                                        step={priceStep}
                                         min="0"
                                         placeholder={restockTarget.unit_cost !== undefined ? String(restockTarget.unit_cost) : '0.00'}
                                         value={restockUnitCost}
@@ -900,7 +926,7 @@ export default function Inventory() {
                                     <input
                                         type="number"
                                         id="restock_price"
-                                        step="0.01"
+                                        step={priceStep}
                                         min="0"
                                         placeholder={restockTarget.selling_price !== undefined ? String(restockTarget.selling_price) : '0.00'}
                                         value={restockSellingPrice}
@@ -926,7 +952,7 @@ export default function Inventory() {
                             <div className="restock-calc-preview">
                                 <span>NEW ESTIMATED TOTAL STOCK:</span>
                                 <strong className="font-mono text-yellow">
-                                    {(parseInt(restockTarget.stock, 10) || 0) + (parseInt(restockQty, 10) || 0)} units
+                                    {(parseInt(restockTarget.stock_quantity ?? restockTarget.stock, 10) || 0) + (parseInt(restockQty, 10) || 0)} units
                                 </strong>
                             </div>
 
@@ -989,7 +1015,7 @@ export default function Inventory() {
                                         onChange={(e) => setEditFormData({ ...editFormData, category: e.target.value })}
                                         required
                                     >
-                                        {DEFAULT_CATEGORIES.map((c) => (
+                                        {editCategoryOptions.map((c) => (
                                             <option key={c} value={c}>{c}</option>
                                         ))}
                                     </select>
@@ -1013,7 +1039,7 @@ export default function Inventory() {
                                     </label>
                                     <input
                                         type="number"
-                                        step="0.01"
+                                        step={priceStep}
                                         min="0"
                                         id="edit_selling_price"
                                         name="selling_price"
@@ -1029,7 +1055,7 @@ export default function Inventory() {
                                     <label htmlFor="edit_unit_cost">Unit Cost ({currency?.code || currency?.symbol || '$'}) *</label>
                                     <input
                                         type="number"
-                                        step="0.01"
+                                        step={priceStep}
                                         min="0"
                                         id="edit_unit_cost"
                                         name="unit_cost"
@@ -1117,18 +1143,18 @@ export default function Inventory() {
                         <div className="delete-summary-box">
                             <div className="restock-part-info">
                                 <span className="restock-sku font-mono">{deleteTarget.sku}</span>
-                                <span className="restock-name">{deleteTarget.name}</span>
+                                <span className="restock-name">{deleteTarget.part_name || deleteTarget.name}</span>
                                 <span className="restock-category text-muted">Category: {deleteTarget.category}</span>
                             </div>
                             <div className="restock-current-badge">
                                 <span className="badge-label">CURRENT STOCK</span>
-                                <span className="badge-val font-mono">{deleteTarget.stock} units</span>
+                                <span className="badge-val font-mono">{deleteTarget.stock_quantity ?? deleteTarget.stock ?? 0} units</span>
                             </div>
                         </div>
 
                         <div className="delete-warning-message">
                             <p>
-                                Are you sure you want to delete <strong>{deleteTarget.name}</strong> (<code>{deleteTarget.sku}</code>) from the inventory catalog?
+                                Are you sure you want to delete <strong>{deleteTarget.part_name || deleteTarget.name}</strong> (<code>{deleteTarget.sku}</code>) from the inventory catalog?
                             </p>
                             <p className="delete-note">
                                 🛡️ <strong>Preservation Note:</strong> Any existing work orders or tax invoices that used this part will safely preserve their billed line items and repair history.
@@ -1163,7 +1189,7 @@ export default function Inventory() {
                 onClose={handleCloseDetails}
                 partId={selectedDetailPartId}
                 valuationMethod={valuationMethod}
-                onRestockRequested={(part) => handleOpenRestockModal(part)}
+                onRestockRequested={isAdmin ? (part) => handleOpenRestockModal(part) : undefined}
             />
         </div>
     );
