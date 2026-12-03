@@ -766,25 +766,44 @@ router.patch("/:id/status", requireRole(["admin", "staff"]), async (req, res) =>
 // Update Work Order Details
 router.patch("/:id/details", requireRole(["admin", "staff"]), async (req, res) => {
     const { id } = req.params;
-    const { bay_assigned, assigned_staff_id, service_advisor_id, estimated_cost, initial_observations } = req.body;
+    const body = req.body || {};
+    const { bay_assigned, assigned_staff_id, service_advisor_id, estimated_cost, initial_observations } = body;
+
+    const hasBay = Object.prototype.hasOwnProperty.call(body, "bay_assigned") && bay_assigned !== undefined;
+    const hasStaff = Object.prototype.hasOwnProperty.call(body, "assigned_staff_id") && assigned_staff_id !== undefined;
+    const hasAdvisor = Object.prototype.hasOwnProperty.call(body, "service_advisor_id") && service_advisor_id !== undefined;
+
+    const cleanBay = hasBay ? (String(bay_assigned || "").trim() || null) : null;
+    const parsedStaff = hasStaff && assigned_staff_id !== "" && assigned_staff_id !== null
+        ? parseInt(assigned_staff_id, 10) : null;
+    const parsedAdvisor = hasAdvisor && service_advisor_id !== "" && service_advisor_id !== null
+        ? parseInt(service_advisor_id, 10) : null;
+
+    if ((hasStaff && assigned_staff_id !== "" && assigned_staff_id !== null && isNaN(parsedStaff))
+        || (hasAdvisor && service_advisor_id !== "" && service_advisor_id !== null && isNaN(parsedAdvisor))) {
+        return res.status(400).json({ error: "Invalid staff or advisor ID." });
+    }
 
     try {
         const query = `
             UPDATE work_order_data 
             SET 
-                bay_assigned = COALESCE($1, bay_assigned),
-                assigned_staff_id = COALESCE($2, assigned_staff_id),
-                service_advisor_id = COALESCE($3, service_advisor_id),
-                estimated_cost = COALESCE($4, estimated_cost),
-                initial_observations = COALESCE($5, initial_observations),
+                bay_assigned = CASE WHEN $1::BOOLEAN THEN $2 ELSE bay_assigned END,
+                assigned_staff_id = CASE WHEN $3::BOOLEAN THEN $4::INT ELSE assigned_staff_id END,
+                service_advisor_id = CASE WHEN $5::BOOLEAN THEN $6::INT ELSE service_advisor_id END,
+                estimated_cost = COALESCE($7, estimated_cost),
+                initial_observations = COALESCE($8, initial_observations),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE work_order_id = $6
+            WHERE work_order_id = $9
             RETURNING *;
         `;
         const result = await pool.query(query, [
-            bay_assigned || null,
-            assigned_staff_id ? parseInt(assigned_staff_id, 10) : null,
-            service_advisor_id ? parseInt(service_advisor_id, 10) : null,
+            hasBay,
+            cleanBay,
+            hasStaff,
+            parsedStaff,
+            hasAdvisor,
+            parsedAdvisor,
             estimated_cost !== undefined ? parseFloat(estimated_cost) : null,
             initial_observations !== undefined ? initial_observations : null,
             id,

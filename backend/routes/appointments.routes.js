@@ -3,14 +3,10 @@ import pool from "../db.js";
 import { getCache, setCache, deleteCachePattern } from "../redis.js";
 import { authenticateToken, requireRole } from "../middleware/auth.js";
 import { cleanupExpiredScheduledTasks } from "../services/scheduleCleanup.js";
+import { combineDateTime, toPgDateString, toTimeHHMM } from "../utils/dateTime.js";
 
 const router = express.Router();
 router.use(authenticateToken);
-
-// Helper to format timestamps
-const combineDateTime = (dateStr, timeStr) => {
-    return `${dateStr}T${timeStr}:00`;
-};
 
 // Helper: Convert "HH:MM" to minutes from midnight
 const timeToMinutes = (timeStr) => {
@@ -21,11 +17,15 @@ const timeToMinutes = (timeStr) => {
 
 // Helper: Validate that a requested slot falls within workshop operating shifts (excluding breaks)
 const validateWithinWorkshopHours = async (client, appointmentDate, startTime, endTime) => {
+    const cleanDate = toPgDateString(appointmentDate);
+    if (!cleanDate) {
+        return { valid: false, error: "Invalid appointment date format." };
+    }
     const settingsRes = await client.query("SELECT working_hours FROM workshop_settings WHERE id = 1;");
     const workingHours = settingsRes.rows[0]?.working_hours;
     if (!workingHours) return { valid: true };
 
-    const targetDate = new Date(`${appointmentDate}T00:00:00`);
+    const targetDate = new Date(`${cleanDate}T00:00:00`);
     let dayOfWeek = targetDate.getDay();
     dayOfWeek = dayOfWeek === 0 ? 7 : dayOfWeek;
 
@@ -897,6 +897,7 @@ router.put("/:id", requireRole(["admin"]), async (req, res) => {
     try {
         await client.query("BEGIN");
 
+        const body = req.body || {};
         const {
             bay_id,
             appointment_date,
@@ -906,13 +907,23 @@ router.put("/:id", requireRole(["admin"]), async (req, res) => {
             customer_notes,
             assigned_staff_id,
             status,
-        } = req.body;
+        } = body;
+
+        const hasStaff = Object.prototype.hasOwnProperty.call(body, "assigned_staff_id") && assigned_staff_id !== undefined;
+        const parsedStaffId = hasStaff && assigned_staff_id !== "" && assigned_staff_id !== null
+            ? parseInt(assigned_staff_id, 10)
+            : null;
+        if (hasStaff && assigned_staff_id !== "" && assigned_staff_id !== null && isNaN(parsedStaffId)) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ error: "Invalid assigned_staff_id." });
+        }
 
         const appRes = await client.query(
             `SELECT a.*, v.license_plate, v.make, v.model, v.owner_id 
              FROM appointments a
              JOIN vehicles v ON a.vehicle_id = v.vehicle_id
-             WHERE a.appointment_id = $1;`,
+             WHERE a.appointment_id = $1
+             FOR UPDATE;`,
             [id]
         );
 
@@ -923,9 +934,14 @@ router.put("/:id", requireRole(["admin"]), async (req, res) => {
 
         const app = appRes.rows[0];
         const targetBayId = bay_id || app.bay_id;
-        const targetDate = appointment_date || app.appointment_date;
-        const targetStart = start_time || app.start_time;
-        const targetEnd = end_time || app.end_time;
+        const targetDate = toPgDateString(appointment_date || app.appointment_date);
+        const targetStart = toTimeHHMM(start_time || app.start_time);
+        const targetEnd = toTimeHHMM(end_time || app.end_time);
+
+        if (!targetDate || !targetStart || !targetEnd || targetStart >= targetEnd) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ error: "Valid appointment date and time window (end after start) are required." });
+        }
 
         // Verify bay
         const bayRes = await client.query("SELECT bay_name, is_active FROM workshop_bays WHERE bay_id = $1;", [targetBayId]);
@@ -1004,21 +1020,22 @@ router.put("/:id", requireRole(["admin"]), async (req, res) => {
 
         // Update linked work order
         if (app.work_order_id) {
-            const scheduledStart = `${targetDate} ${targetStart}:00`;
-            const scheduledEnd = `${targetDate} ${targetEnd}:00`;
+            const scheduledStart = combineDateTime(targetDate, targetStart);
+            const scheduledEnd = combineDateTime(targetDate, targetEnd);
             await client.query(
                 `UPDATE work_order_data
                  SET bay_assigned = $1,
                      scheduled_start = $2::TIMESTAMPTZ,
                      scheduled_end = $3::TIMESTAMPTZ,
-                     assigned_staff_id = COALESCE($4, assigned_staff_id),
+                     assigned_staff_id = CASE WHEN $4::BOOLEAN THEN $5::INT ELSE assigned_staff_id END,
                      updated_at = CURRENT_TIMESTAMP
-                 WHERE work_order_id = $5;`,
+                 WHERE work_order_id = $6;`,
                 [
                     targetBayId,
                     scheduledStart,
                     scheduledEnd,
-                    assigned_staff_id ? parseInt(assigned_staff_id, 10) : null,
+                    hasStaff,
+                    parsedStaffId,
                     app.work_order_id,
                 ]
             );
@@ -1030,15 +1047,16 @@ router.put("/:id", requireRole(["admin"]), async (req, res) => {
                      scheduled_date = $2::DATE,
                      start_time = $3::TIME,
                      end_time = $4::TIME,
-                     assigned_staff_id = COALESCE($5, assigned_staff_id),
+                     assigned_staff_id = CASE WHEN $5::BOOLEAN THEN $6::INT ELSE assigned_staff_id END,
                      updated_at = CURRENT_TIMESTAMP
-                 WHERE work_order_id = $6 AND status NOT IN ('cancelled', 'completed');`,
+                 WHERE work_order_id = $7 AND status NOT IN ('cancelled', 'completed');`,
                 [
                     targetBayId,
                     targetDate,
                     targetStart,
                     targetEnd,
-                    assigned_staff_id ? parseInt(assigned_staff_id, 10) : null,
+                    hasStaff,
+                    parsedStaffId,
                     app.work_order_id,
                 ]
             );
