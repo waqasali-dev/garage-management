@@ -141,9 +141,16 @@ export function extractCleanAnswer(rawText) {
 /**
  * Safe SQL Query Executor with Role Enforcement & Read-Only Protection
  */
-export async function executeSafeSqlQuery(sql, params = [], role = 'admin', constantOwnerId = null) {
+export async function executeSafeSqlQuery(sql, params = [], role = '', constantOwnerId = null) {
     if (!sql || typeof sql !== 'string') {
         return { error: 'Invalid SQL query provided.' };
+    }
+
+    const normalizedRole = String(role || '').trim().toLowerCase();
+    const isAdmin = normalizedRole === 'admin';
+    const isOwner = normalizedRole === 'owner' || normalizedRole === 'car_owner';
+    if (!isAdmin && !isOwner) {
+        return { error: 'SECURITY BLOCK: Unauthorized role for SQL execution.' };
     }
 
     // Strip SQL comments (single line -- and multi-line /* */) before any validation
@@ -152,25 +159,27 @@ export async function executeSafeSqlQuery(sql, params = [], role = 'admin', cons
         .replace(/\/\*[\s\S]*?\*\//g, ' ')
         .trim();
 
-    const upper = cleanSql.toUpperCase();
+    // Strip quoted string literals when inspecting SQL structure/operators
+    const sqlStructureOnly = cleanSql.replace(/'(?:''|[^'])*'/g, "''");
+    const upper = sqlStructureOnly.toUpperCase();
 
-    // 1. Enforce SELECT only — strictly forbid modifications, schema alterations, or multi-statement chains
+    // 1. Enforce SELECT only — strictly forbid modifications, set operations, schema alterations, or multi-statement chains
     const forbiddenKeywords = [
         'INSERT', 'UPDATE', 'DELETE', 'DROP', 'ALTER', 'TRUNCATE',
         'CREATE', 'REPLACE', 'GRANT', 'REVOKE', 'EXEC', 'EXECUTE',
-        'UNION ALL SELECT', 'INTO OUTFILE', 'INTO DUMPFILE'
+        'UNION', 'INTERSECT', 'EXCEPT', 'INTO', 'COPY', 'CALL', 'DO'
     ];
 
     for (const keyword of forbiddenKeywords) {
         const regex = new RegExp(`\\b${keyword}\\b`, 'i');
-        if (regex.test(cleanSql)) {
+        if (regex.test(sqlStructureOnly)) {
             return {
-                error: `SECURITY BLOCK: Forbidden operation '${keyword}'. Only read-only SELECT queries are permitted.`
+                error: `SECURITY BLOCK: Forbidden operation '${keyword}'. Only single read-only SELECT queries are permitted.`
             };
         }
     }
 
-    if (/;[\s\S]*\S/.test(cleanSql)) {
+    if (/;[\s\S]*\S/.test(sqlStructureOnly)) {
         return { error: 'SECURITY BLOCK: Multiple SQL statements are strictly prohibited.' };
     }
 
@@ -180,23 +189,32 @@ export async function executeSafeSqlQuery(sql, params = [], role = 'admin', cons
         };
     }
 
-    // 2. Prevent access to system and credential tables
-    if (/\b(users|information_schema|pg_catalog|pg_tables|pg_user|pg_shadow)\b/i.test(cleanSql)) {
+    // 2. Prevent access to system catalogs, credential tables, and dynamic SQL functions
+    if (/\b(users|information_schema|pg_catalog|pg_tables|pg_views|pg_roles|pg_authid|pg_user|pg_shadow|pg_stat_activity|pg_settings|query_to_xml|table_to_xml|database_to_xml|query_to_json|dblink|pg_read_file|pg_ls_dir|lo_import|lo_export|set_config)\b/i.test(cleanSql)) {
         return {
-            error: 'SECURITY BLOCK: Access to system credentials and database metadata tables is strictly prohibited.'
+            error: 'SECURITY BLOCK: Access to system credentials, database metadata tables, and dynamic SQL functions is strictly prohibited.'
         };
     }
 
     // 3. For Owner role: enforce constant owner_id isolation for personal record tables
-    if (role === 'owner' || role === 'car_owner') {
+    if (isOwner) {
         if (!constantOwnerId) {
             return { error: 'SECURITY BLOCK: Missing constant customer identifier for owner session.' };
         }
 
-        // Forbid customer queries into internal workshop administration
-        if (/\b(audit_logs|staff_data|workshop_settings)\b/i.test(cleanSql)) {
+        // Forbid customer queries into internal workshop administration & cost/batch tables
+        if (/\b(audit_logs|staff_data|workshop_settings|workshop_bays|inventory_batches|inventory_price_history|work_order_item_allocations)\b/i.test(cleanSql)) {
             return {
-                error: 'SECURITY BLOCK: Customer accounts are not permitted to inspect internal staff records, audit logs, or system configuration.'
+                error: 'SECURITY BLOCK: Customer accounts are not permitted to inspect internal staff records, audit logs, batch costs, or system configuration.'
+            };
+        }
+
+        // Reject common boolean tautologies or negation tricks used to bypass WHERE owner_id filters
+        if (/\bOR\s+(?:1\s*=\s*1|TRUE|NOT\s+FALSE|''\s*=\s*'')\b/i.test(sqlStructureOnly)
+            || /''\s*=\s*''\s+OR\b/i.test(sqlStructureOnly)
+            || /\bowner_id\s*(!=|<>|\bIS\s+NOT\b)/i.test(sqlStructureOnly)) {
+            return {
+                error: 'SECURITY BLOCK: Tautologies and negative owner_id comparisons are prohibited for customer queries.'
             };
         }
 
@@ -204,12 +222,31 @@ export async function executeSafeSqlQuery(sql, params = [], role = 'admin', cons
         const isQueryingPersonalData = /\b(vehicles|work_order_data|invoice_data|scheduled_tasks|car_owners|appointments|work_order_items|work_order_media)\b/i.test(cleanSql);
         if (isQueryingPersonalData) {
             const ownerIdClean = String(constantOwnerId).trim();
-            const ownerRegex = new RegExp(`['"]?${ownerIdClean}['"]?`, 'i');
-            const paramsMatch = Array.isArray(params) && params.some((p) => String(p).trim().toUpperCase() === ownerIdClean.toUpperCase());
+            const escapedOwnerId = ownerIdClean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const literalOwnerFilter = new RegExp(`(?:[a-z_][a-z0-9_]*\\.)?owner_id\\s*=\\s*'${escapedOwnerId}'`, 'i');
+            const paramIndex = Array.isArray(params)
+                ? params.findIndex((p) => String(p).trim().toUpperCase() === ownerIdClean.toUpperCase())
+                : -1;
+            const paramOwnerFilter = paramIndex >= 0
+                ? new RegExp(`(?:[a-z_][a-z0-9_]*\\.)?owner_id\\s*=\\s*\\$${paramIndex + 1}\\b`, 'i')
+                : null;
 
-            if (!ownerRegex.test(cleanSql) && !paramsMatch) {
+            const hasExplicitWhereOwner =
+                /\bWHERE\b/i.test(sqlStructureOnly) &&
+                (literalOwnerFilter.test(cleanSql) || (paramOwnerFilter && paramOwnerFilter.test(cleanSql)));
+
+            // Strip parenthesized subexpressions so valid filters like AND (status = 'in_progress' OR status = 'ready')
+            // are allowed, while top-level WHERE owner_id = ... OR ... bypasses are strictly rejected
+            const whereSegment = sqlStructureOnly.split(/\bWHERE\b/i).slice(1).join(' WHERE ');
+            let topLevelWhere = whereSegment;
+            while (/\([^()]*\)/.test(topLevelWhere)) {
+                topLevelWhere = topLevelWhere.replace(/\([^()]*\)/g, ' ');
+            }
+            const hasDangerousTopLevelOr = /\bOR\b/i.test(topLevelWhere);
+
+            if (!hasExplicitWhereOwner || hasDangerousTopLevelOr) {
                 return {
-                    error: `SECURITY BLOCK: Customer queries must strictly filter by authenticated owner ID (${ownerIdClean}).`
+                    error: `SECURITY BLOCK: Customer queries must include a strict AND-scoped WHERE owner_id = '${ownerIdClean}' filter.`
                 };
             }
         }
@@ -294,19 +331,23 @@ WHEN REJECTING (isSevere: true):
 ==============================================================================
 DATABASE SCHEMA (ACCESSIBLE TABLES ONLY):
 ==============================================================================
-1. car_owners (owner_id VARCHAR PK, full_name VARCHAR, phone_number VARCHAR, email_address VARCHAR, billing_address TEXT, is_vip BOOLEAN, created_at TIMESTAMPTZ)
-2. vehicles (vehicle_id VARCHAR PK, owner_id VARCHAR FK, vin VARCHAR, make VARCHAR, model VARCHAR, year INT, license_plate VARCHAR, created_at TIMESTAMPTZ)
-3. work_order_data (work_order_id VARCHAR PK, vehicle_id VARCHAR FK, assigned_staff_id INT FK, service_advisor_id INT FK, status work_order_status ['received','diagnosed','in_progress','ready','completed','cancelled'], bay_assigned VARCHAR, scheduled_start TIMESTAMPTZ, scheduled_end TIMESTAMPTZ, initial_observations TEXT, estimated_cost NUMERIC, total_cost NUMERIC, created_at TIMESTAMPTZ)
+1. car_owners (owner_id VARCHAR PK, full_name VARCHAR, phone_number VARCHAR, email_address VARCHAR, billing_address TEXT, vat_number VARCHAR, is_vip BOOLEAN, created_at TIMESTAMPTZ)
+2. vehicles (vehicle_id VARCHAR PK, owner_id VARCHAR FK, vin VARCHAR, make VARCHAR, model VARCHAR, year INT, license_plate VARCHAR, vehicle_type VARCHAR, created_at TIMESTAMPTZ)
+3. work_order_data (work_order_id VARCHAR PK, vehicle_id VARCHAR FK, assigned_staff_id INT FK, service_advisor_id INT FK, status work_order_status ['received','scheduled','diagnosed','approved','in_progress','quality_check','ready','completed','cancelled'], bay_assigned VARCHAR, scheduled_start TIMESTAMPTZ, scheduled_end TIMESTAMPTZ, initial_observations TEXT, estimated_cost NUMERIC, total_cost NUMERIC, booked_by VARCHAR, created_at TIMESTAMPTZ)
 4. work_order_items (item_id INT PK, work_order_id VARCHAR FK, item_type ['part','labor'], part_id INT FK, description TEXT, quantity_or_hours NUMERIC, unit_price NUMERIC, total_price NUMERIC)
 5. work_order_media (media_id INT PK, work_order_id VARCHAR FK, file_url TEXT, file_type ['vehicle_condition','part_damage','receipt','other'], uploaded_at TIMESTAMPTZ)
 6. inventory_data (part_id INT PK, sku VARCHAR, part_name VARCHAR, category VARCHAR, stock_quantity INT, reorder_threshold INT, unit_cost NUMERIC, selling_price NUMERIC, created_at TIMESTAMPTZ)
-7. invoice_data (invoice_id VARCHAR PK, work_order_id VARCHAR FK, owner_id VARCHAR FK, subtotal NUMERIC, tax_amount NUMERIC, total_amount NUMERIC, status ['pending','paid','overdue','cancelled'], date_issued DATE, date_due DATE, date_paid DATE)
-8. scheduled_tasks (task_id VARCHAR PK, vehicle_id VARCHAR FK, work_order_id VARCHAR FK, assigned_staff_id INT FK, title VARCHAR, description TEXT, scheduled_date DATE, scheduled_time TIME, priority ['low','standard','high','urgent'], status ['scheduled','in_progress','completed','cancelled'], created_at TIMESTAMPTZ)
-9. staff_data (staff_id INT PK, full_name VARCHAR, role VARCHAR, email VARCHAR, phone_number VARCHAR, hourly_rate NUMERIC, is_active BOOLEAN, created_at TIMESTAMPTZ)
-10. audit_logs (log_id INT PK, work_order_id VARCHAR FK, staff_id INT FK, event_type VARCHAR, description TEXT, payload_json JSONB, created_at TIMESTAMPTZ)
+7. invoice_data (invoice_id VARCHAR PK, work_order_id VARCHAR FK, owner_id VARCHAR FK, subtotal NUMERIC, tax_percentage NUMERIC, tax_amount NUMERIC, total_amount NUMERIC, status ['pending','paid','overdue','cancelled'], customer_vat VARCHAR, date_issued DATE, date_due DATE, date_paid DATE)
+8. scheduled_tasks (task_id VARCHAR PK, vehicle_id VARCHAR FK, work_order_id VARCHAR FK, assigned_staff_id INT FK, task_title VARCHAR, task_description TEXT, bay_assigned VARCHAR, scheduled_date DATE, start_time TIME, end_time TIME, duration_hours NUMERIC, priority ['low','standard','high','urgent'], status ['scheduled','in_progress','completed','cancelled'], created_at TIMESTAMPTZ)
+9. appointments (appointment_id VARCHAR PK, owner_id VARCHAR FK, vehicle_id VARCHAR FK, bay_id VARCHAR FK, work_order_id VARCHAR FK, appointment_date DATE, start_time TIME, end_time TIME, service_type VARCHAR, customer_notes TEXT, status ['confirmed','in_bay','completed','cancelled','no_show'], booked_by VARCHAR, created_at TIMESTAMPTZ)
+10. workshop_bays (bay_id VARCHAR PK, bay_name VARCHAR, bay_type VARCHAR, opening_time TIME, closing_time TIME, slot_duration_minutes INT, is_active BOOLEAN) [Admin only]
+11. workshop_settings (id INT PK, tax_percentage NUMERIC, currency_code VARCHAR, currency_symbol VARCHAR, currency_decimals INT, workshop_name VARCHAR, valuation_method VARCHAR, working_hours JSONB) [Admin only]
+12. staff_data (staff_id INT PK, full_name VARCHAR, role VARCHAR, email VARCHAR, phone_number VARCHAR, hourly_rate NUMERIC, is_active BOOLEAN, created_at TIMESTAMPTZ) [Admin only]
+13. audit_logs (log_id INT PK, work_order_id VARCHAR FK, staff_id INT FK, event_type VARCHAR, description TEXT, payload_json JSONB, created_at TIMESTAMPTZ) [Admin only]
 
 RESTRICTED / EXCLUDED TABLES:
 - The "users" table is FORBIDDEN and CANNOT be accessed by any user or query.
+- Customers cannot query staff_data, audit_logs, workshop_settings, workshop_bays, inventory_batches, inventory_price_history, or work_order_item_allocations.
 
 ==============================================================================
 OUTPUT PROTOCOL (STRICT JSON SCHEMA):
@@ -432,8 +473,17 @@ export async function runGarageAgentTask({
     maxSteps = 6,
 }) {
     // 1. Initial Validation
-    const isOwner = role === 'owner' || role === 'car_owner';
-    const constantOwnerId = isOwner ? (ownerId || '').trim() : null;
+    const normalizedRole = String(role || '').trim().toLowerCase();
+    const isAdmin = normalizedRole === 'admin';
+    const isOwner = normalizedRole === 'owner' || normalizedRole === 'car_owner';
+    if (!isAdmin && !isOwner) {
+        return {
+            isSevere: true,
+            answer: '⚠️ **Access Denied**: Only administrators and car owners may use Precision AI.',
+            steps: [],
+        };
+    }
+    const constantOwnerId = isOwner ? String(ownerId || '').trim() : null;
 
     if (isOwner && !constantOwnerId) {
         return {
@@ -468,9 +518,13 @@ export async function runGarageAgentTask({
 
     const systemPromptText = buildSystemPrompt(role, constantOwnerId);
 
+    const safeHistory = Array.isArray(chatHistory)
+        ? chatHistory.filter((m) => m && typeof m === 'object' && m.content !== undefined).slice(-20)
+        : [];
+
     const messages = [
         { role: 'system', content: systemPromptText },
-        ...chatHistory.map((m) => ({
+        ...safeHistory.map((m) => ({
             role: m.role === 'assistant' ? 'assistant' : 'user',
             content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
         })),

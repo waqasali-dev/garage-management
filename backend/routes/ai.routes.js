@@ -13,11 +13,11 @@ router.get("/suggestions", authenticateToken, async (req, res) => {
         const rawRole = (req.user?.role || "").toLowerCase();
         const role = rawRole === "car_owner" ? "owner" : rawRole;
 
-        // Staff are explicitly blocked from AI access
-        if (role === "staff") {
+        // Explicitly allow only admin and owner roles (reject staff and unknown/empty roles)
+        if (role !== "admin" && role !== "owner") {
             return res.status(403).json({
-                error: "Access Denied: Staff accounts do not have access to the Precision AI Assistant.",
-                code: "STAFF_AI_FORBIDDEN",
+                error: "Access Denied: Only administrators and car owners have access to the Precision AI Assistant.",
+                code: "AI_ACCESS_FORBIDDEN",
             });
         }
 
@@ -69,11 +69,11 @@ router.post("/chat", authenticateToken, async (req, res) => {
         const rawRole = (req.user?.role || "").toLowerCase();
         const role = rawRole === "car_owner" ? "owner" : rawRole;
 
-        // 1. STRICT RULE: Staff have NO AI access
-        if (role === "staff") {
+        // 1. STRICT RULE: Explicitly allow ONLY admin and owner roles
+        if (role !== "admin" && role !== "owner") {
             return res.status(403).json({
-                error: "Access Denied: Staff accounts do not have access to the Precision AI Assistant.",
-                code: "STAFF_AI_FORBIDDEN",
+                error: "Access Denied: Only administrators and car owners have access to the Precision AI Assistant.",
+                code: "AI_ACCESS_FORBIDDEN",
             });
         }
 
@@ -112,10 +112,14 @@ router.post("/chat", authenticateToken, async (req, res) => {
             }
         }
 
+        const safeHistory = Array.isArray(chatHistory)
+            ? chatHistory.filter((m) => m && typeof m === "object" && m.content !== undefined).slice(-20)
+            : [];
+
         // 3. Execute AI Agent Task
         const result = await runGarageAgentTask({
             prompt: prompt.trim(),
-            chatHistory: Array.isArray(chatHistory) ? chatHistory : [],
+            chatHistory: safeHistory,
             role: role,
             ownerId: constantOwnerId,
         });
