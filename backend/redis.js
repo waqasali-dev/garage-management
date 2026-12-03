@@ -162,8 +162,9 @@ export const getCacheStats = () => {
     };
 };
 
-// In-Memory Lock Fallback Map (for offline/direct DB mode or local resiliency)
+// In-Memory Lock & Idempotency Fallback Maps (for offline/direct DB mode or local resiliency)
 const memoryLocks = new Map();
+const memoryIdempotency = new Map();
 
 export const acquireLock = async (key, ttlSeconds = 15) => {
     try {
@@ -213,10 +214,28 @@ export const getIdempotencyRecord = async (key) => {
     } catch (err) {
         console.warn(`Upstash getIdempotencyRecord error for key [${key}]:`, err.message);
     }
+
+    const memEntry = memoryIdempotency.get(key);
+    if (memEntry) {
+        if (Date.now() < memEntry.expiresAt) {
+            return memEntry.value;
+        }
+        memoryIdempotency.delete(key);
+    }
     return null;
 };
 
 export const setIdempotencyRecord = async (key, responseObj, ttlSeconds = 60) => {
+    memoryIdempotency.set(key, {
+        value: responseObj,
+        expiresAt: Date.now() + ttlSeconds * 1000,
+    });
+    if (memoryIdempotency.size > 500) {
+        const now = Date.now();
+        for (const [k, v] of memoryIdempotency.entries()) {
+            if (now >= v.expiresAt) memoryIdempotency.delete(k);
+        }
+    }
     try {
         if (redis && isConfigured) {
             await redis.set(key, JSON.stringify(responseObj), { ex: ttlSeconds });
