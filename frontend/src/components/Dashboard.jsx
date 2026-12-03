@@ -40,20 +40,60 @@ const getStatusBadge = (status) => {
     }
 };
 
-export default function Dashboard() {
-    const navigate = useNavigate();
-    const { formatCurrency } = useCurrency();
-    const searchInputRef = useRef(null);
-    const [currentTime, setCurrentTime] = useState(new Date());
-    const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-    const [searchTerm, setSearchTerm] = useState('');
-    const [statusFilter, setStatusFilter] = useState('all');
+// Workshop shift detector based on current hour
+const getWorkshopShift = (date) => {
+    const hour = date.getHours();
+    if (hour >= 8 && hour < 13) return { name: 'Morning Diagnostics', tone: 'shift-morning' };
+    if (hour >= 13 && hour < 18) return { name: 'Peak Afternoon Repairs', tone: 'shift-peak' };
+    if (hour >= 18 && hour < 22) return { name: 'Evening Quality Handover', tone: 'shift-evening' };
+    return { name: 'Night Standby Bay', tone: 'shift-night' };
+};
 
-    // Real-time ticking clock
+// Parse Postgres DECIMAL string safely so "0.00" falls back to estimated_cost
+const resolveOrderAmount = (wo) => {
+    const actual = parseFloat(wo.total_cost);
+    const estimated = parseFloat(wo.estimated_cost);
+    if (Number.isFinite(actual) && actual > 0) return actual;
+    if (Number.isFinite(estimated) && estimated > 0) return estimated;
+    return Number.isFinite(actual) ? actual : 0;
+};
+
+// Isolated 1-second telemetry clock so ticks do not re-render Dashboard lists
+function WorkshopLiveTelemetry() {
+    const [currentTime, setCurrentTime] = useState(() => new Date());
+
     useEffect(() => {
         const timer = setInterval(() => setCurrentTime(new Date()), 1000);
         return () => clearInterval(timer);
     }, []);
+
+    const currentShift = useMemo(() => getWorkshopShift(currentTime), [currentTime]);
+
+    return (
+        <div className="dashboard-telemetry-cluster">
+            <div className="telemetry-clock-pill font-mono">
+                <AccessTimeIcon style={{ fontSize: '15px', color: 'var(--accent-yellow)' }} />
+                <span>{currentTime.toLocaleTimeString('en-US', { hour12: false })}</span>
+            </div>
+            <div className={`shift-status-pill ${currentShift.tone}`}>
+                <PrecisionManufacturingIcon style={{ fontSize: '15px' }} />
+                <span>{currentShift.name}</span>
+            </div>
+            <div className="status-pill">
+                <span className="pulse-dot"></span>
+                <span>Network Online</span>
+            </div>
+        </div>
+    );
+}
+
+export default function Dashboard() {
+    const navigate = useNavigate();
+    const { formatCurrency } = useCurrency();
+    const searchInputRef = useRef(null);
+    const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+    const [searchTerm, setSearchTerm] = useState('');
+    const [statusFilter, setStatusFilter] = useState('all');
 
     // '/' Keyboard shortcut to focus search
     useEffect(() => {
@@ -66,17 +106,6 @@ export default function Dashboard() {
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
     }, []);
-
-    // Workshop shift detector based on current hour
-    const getWorkshopShift = (date) => {
-        const hour = date.getHours();
-        if (hour >= 8 && hour < 13) return { name: 'Morning Diagnostics', tone: 'shift-morning' };
-        if (hour >= 13 && hour < 18) return { name: 'Peak Afternoon Repairs', tone: 'shift-peak' };
-        if (hour >= 18 && hour < 22) return { name: 'Evening Quality Handover', tone: 'shift-evening' };
-        return { name: 'Night Standby Bay', tone: 'shift-night' };
-    };
-
-    const currentShift = useMemo(() => getWorkshopShift(currentTime), [currentTime]);
 
     // Live data states
     const [workOrders, setWorkOrders] = useState([]);
@@ -153,9 +182,15 @@ export default function Dashboard() {
         );
     }, [workOrders]);
 
+    // Filter active work orders or completed orders when user clicks Completed KPI
     const filteredOrders = useMemo(() => {
         const query = searchTerm.toLowerCase();
-        return activeWorkOrders.filter((wo) => {
+        const baseList =
+            statusFilter === 'completed'
+                ? workOrders.filter((wo) => wo.status === 'completed')
+                : activeWorkOrders;
+
+        return baseList.filter((wo) => {
             const matchesSearch =
                 (wo.work_order_id || '').toLowerCase().includes(query) ||
                 (wo.make || '').toLowerCase().includes(query) ||
@@ -165,21 +200,25 @@ export default function Dashboard() {
                 (wo.owner_name || '').toLowerCase().includes(query) ||
                 (wo.assigned_staff_name || '').toLowerCase().includes(query);
 
-            const matchesStatus = statusFilter === 'all' || wo.status === statusFilter;
+            const matchesStatus =
+                statusFilter === 'all' || statusFilter === 'completed' || wo.status === statusFilter;
             return matchesSearch && matchesStatus;
         });
-    }, [activeWorkOrders, searchTerm, statusFilter]);
+    }, [activeWorkOrders, workOrders, searchTerm, statusFilter]);
 
-    // KPI Metrics calculation
+    // KPI Metrics calculation (exclude cancelled orders from revenue)
     const inProgressCount = useMemo(() => workOrders.filter((w) => w.status === 'in_progress').length, [workOrders]);
     const receivedCount = useMemo(() => workOrders.filter((w) => w.status === 'received').length, [workOrders]);
     const diagnosedCount = useMemo(() => workOrders.filter((w) => w.status === 'diagnosed').length, [workOrders]);
     const readyCount = useMemo(() => workOrders.filter((w) => w.status === 'ready').length, [workOrders]);
     const completedCount = useMemo(() => workOrders.filter((w) => w.status === 'completed').length, [workOrders]);
-    const totalRevenue = useMemo(() => workOrders.reduce(
-        (sum, w) => sum + (parseFloat(w.total_cost) || parseFloat(w.estimated_cost) || 0),
-        0
-    ), [workOrders]);
+    const totalRevenue = useMemo(
+        () =>
+            workOrders
+                .filter((w) => w.status !== 'cancelled')
+                .reduce((sum, w) => sum + resolveOrderAmount(w), 0),
+        [workOrders]
+    );
 
     return (
         <div className="dashboard-layout">
@@ -246,20 +285,7 @@ export default function Dashboard() {
                             <h2 className="page-title">Workshop Control Terminal</h2>
                             <p className="page-subtitle">Real-time status of active repairs, vehicle queue, and shop floor activity.</p>
                         </div>
-                        <div className="dashboard-telemetry-cluster">
-                            <div className="telemetry-clock-pill font-mono">
-                                <AccessTimeIcon style={{ fontSize: '15px', color: 'var(--accent-yellow)' }} />
-                                <span>{currentTime.toLocaleTimeString('en-US', { hour12: false })}</span>
-                            </div>
-                            <div className={`shift-status-pill ${currentShift.tone}`}>
-                                <PrecisionManufacturingIcon style={{ fontSize: '15px' }} />
-                                <span>{currentShift.name}</span>
-                            </div>
-                            <div className="status-pill">
-                                <span className="pulse-dot"></span>
-                                <span>Network Online</span>
-                            </div>
-                        </div>
+                        <WorkshopLiveTelemetry />
                     </section>
 
                     {/* Top Micro-KPI Stats Row */}
@@ -466,7 +492,7 @@ export default function Dashboard() {
                                                         <span className="bay-pill font-mono">📍 {wo.bay_assigned}</span>
                                                     )}
                                                     <span className="cost-val font-mono">
-                                                        {formatCurrency(wo.total_cost || wo.estimated_cost || 0)}
+                                                        {formatCurrency(resolveOrderAmount(wo))}
                                                     </span>
                                                     <span className="date-sub font-mono">{dateStr}</span>
                                                     <button
