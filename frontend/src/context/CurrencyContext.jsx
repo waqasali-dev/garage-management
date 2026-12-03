@@ -21,32 +21,46 @@ export const CURRENCY_PRESETS = [
 
 const LOCAL_STORAGE_SETTINGS_KEY = 'garage_workshop_settings';
 
+const DEFAULT_WORKING_HOURS = {
+    operating_days: [1, 2, 3, 4, 5, 6],
+    slot_duration_minutes: 60,
+    shifts: [
+        { id: 'shift-1', start: '08:00', end: '13:00', label: 'Morning Shift' },
+        { id: 'shift-2', start: '16:00', end: '20:00', label: 'Evening Shift' },
+    ],
+};
+
+const normalizeSettingsData = (raw = {}, fallback = {}) => {
+    const parsedTax = Number(raw?.tax_percentage);
+    const parsedDecimals = Number(raw?.currency_decimals);
+    return {
+        tax_percentage:
+            raw?.tax_percentage !== null && raw?.tax_percentage !== undefined && Number.isFinite(parsedTax)
+                ? parsedTax
+                : (Number.isFinite(Number(fallback.tax_percentage)) ? Number(fallback.tax_percentage) : 5.0),
+        currency_code: raw?.currency_code || fallback.currency_code || 'USD',
+        currency_symbol: raw?.currency_symbol || fallback.currency_symbol || '$',
+        currency_decimals:
+            raw?.currency_decimals !== null && raw?.currency_decimals !== undefined && Number.isInteger(parsedDecimals)
+                ? Math.max(0, Math.min(4, parsedDecimals))
+                : (Number.isInteger(Number(fallback.currency_decimals)) ? Number(fallback.currency_decimals) : 2),
+        workshop_name: raw?.workshop_name || fallback.workshop_name || 'Precision Garage',
+        valuation_method: raw?.valuation_method || fallback.valuation_method || 'fifo',
+        working_hours: raw?.working_hours || fallback.working_hours || DEFAULT_WORKING_HOURS,
+    };
+};
+
 export function CurrencyProvider({ children }) {
     const [settings, setSettings] = useState(() => {
         try {
             const cached = localStorage.getItem(LOCAL_STORAGE_SETTINGS_KEY);
             if (cached) {
-                return JSON.parse(cached);
+                return normalizeSettingsData(JSON.parse(cached));
             }
         } catch (e) {
             console.warn('Failed to parse cached workshop settings:', e);
         }
-        return {
-            tax_percentage: 5.0,
-            currency_code: 'USD',
-            currency_symbol: '$',
-            currency_decimals: 2,
-            workshop_name: 'Precision Garage',
-            valuation_method: 'fifo',
-            working_hours: {
-                operating_days: [1, 2, 3, 4, 5, 6],
-                slot_duration_minutes: 60,
-                shifts: [
-                    { id: 'shift-1', start: '08:00', end: '13:00', label: 'Morning Shift' },
-                    { id: 'shift-2', start: '16:00', end: '20:00', label: 'Evening Shift' },
-                ],
-            },
-        };
+        return normalizeSettingsData();
     });
 
     const [isLoadingSettings, setIsLoadingSettings] = useState(false);
@@ -60,22 +74,7 @@ export function CurrencyProvider({ children }) {
             if (res.ok) {
                 const json = await res.json();
                 if (json.success && json.data) {
-                    const data = {
-                        tax_percentage: parseFloat(json.data.tax_percentage) || 5.0,
-                        currency_code: json.data.currency_code || 'USD',
-                        currency_symbol: json.data.currency_symbol || '$',
-                        currency_decimals: json.data.currency_decimals !== undefined ? json.data.currency_decimals : 2,
-                        workshop_name: json.data.workshop_name || 'Precision Garage',
-                        valuation_method: json.data.valuation_method || 'fifo',
-                        working_hours: json.data.working_hours || {
-                            operating_days: [1, 2, 3, 4, 5, 6],
-                            slot_duration_minutes: 60,
-                            shifts: [
-                                { id: 'shift-1', start: '08:00', end: '13:00', label: 'Morning Shift' },
-                                { id: 'shift-2', start: '16:00', end: '20:00', label: 'Evening Shift' },
-                            ],
-                        },
-                    };
+                    const data = normalizeSettingsData(json.data);
                     setSettings(data);
                     try {
                         localStorage.setItem(LOCAL_STORAGE_SETTINGS_KEY, JSON.stringify(data));
@@ -97,9 +96,15 @@ export function CurrencyProvider({ children }) {
     const formatCurrency = useCallback((amount, options = {}) => {
         if (amount === undefined || amount === null || amount === '') return '--';
         const num = typeof amount === 'number' ? amount : parseFloat(amount);
-        if (isNaN(num)) return '--';
+        if (!Number.isFinite(num)) return '--';
 
-        const decimals = options.decimals !== undefined ? options.decimals : settings.currency_decimals;
+        const parsedOptDecimals = Number(options.decimals);
+        const parsedSettingDecimals = Number(settings.currency_decimals);
+        const decimals =
+            options.decimals !== undefined && options.decimals !== null && Number.isInteger(parsedOptDecimals)
+                ? parsedOptDecimals
+                : (Number.isInteger(parsedSettingDecimals) ? parsedSettingDecimals : 2);
+
         const formattedNum = num.toLocaleString('en-US', {
             minimumFractionDigits: decimals,
             maximumFractionDigits: decimals,
@@ -121,11 +126,17 @@ export function CurrencyProvider({ children }) {
 
     // Format raw number without currency symbol
     const formatRaw = useCallback((amount, customDecimals) => {
-        if (amount === undefined || amount === null || amount === '') return '0.00';
-        const num = typeof amount === 'number' ? amount : parseFloat(amount);
-        if (isNaN(num)) return '0.00';
+        const parsedCustom = Number(customDecimals);
+        const parsedSetting = Number(settings.currency_decimals);
+        const decimals =
+            customDecimals !== undefined && customDecimals !== null && Number.isInteger(parsedCustom)
+                ? parsedCustom
+                : (Number.isInteger(parsedSetting) ? parsedSetting : 2);
 
-        const decimals = customDecimals !== undefined ? customDecimals : settings.currency_decimals;
+        if (amount === undefined || amount === null || amount === '') return (0).toFixed(decimals);
+        const num = typeof amount === 'number' ? amount : parseFloat(amount);
+        if (!Number.isFinite(num)) return (0).toFixed(decimals);
+
         return num.toFixed(decimals);
     }, [settings.currency_decimals]);
 
@@ -146,15 +157,10 @@ export function CurrencyProvider({ children }) {
             throw new Error(json.error || 'Failed to update workshop settings');
         }
 
-        const data = {
-            tax_percentage: parseFloat(json.data.tax_percentage) || 5.0,
-            currency_code: json.data.currency_code || 'USD',
-            currency_symbol: json.data.currency_symbol || '$',
-            currency_decimals: json.data.currency_decimals !== undefined ? json.data.currency_decimals : 2,
-            workshop_name: json.data.workshop_name || 'Precision Garage',
-            valuation_method: json.data.valuation_method || newSettings.valuation_method || settings.valuation_method || 'fifo',
-            working_hours: json.data.working_hours || newSettings.working_hours || settings.working_hours,
-        };
+        const data = normalizeSettingsData(json.data, {
+            valuation_method: newSettings.valuation_method || settings.valuation_method || 'fifo',
+            working_hours: newSettings.working_hours || settings.working_hours,
+        });
         setSettings(data);
         try {
             localStorage.setItem(LOCAL_STORAGE_SETTINGS_KEY, JSON.stringify(data));
