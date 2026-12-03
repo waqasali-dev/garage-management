@@ -1,5 +1,5 @@
 import React from 'react';
-import { NavLink, useNavigate } from 'react-router-dom';
+import { NavLink, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 import './css/Sidebar.css';
@@ -13,6 +13,7 @@ const getInitials = (name) => {
 
 export default function Sidebar({ isOpen, onClose }) {
     const navigate = useNavigate();
+    const location = useLocation();
     const { user, role, isAdmin, isStaff, isOwner, logout } = useAuth();
     const { openSettingsModal } = useCurrency();
 
@@ -36,14 +37,26 @@ export default function Sidebar({ isOpen, onClose }) {
         ? 'role-staff'
         : 'role-owner';
 
+    const isNavItemActive = (to, routerIsActive) => {
+        if (to.includes('?')) {
+            const [targetPath, targetSearch] = to.split('?');
+            return location.pathname === targetPath && location.search === `?${targetSearch}`;
+        }
+        return routerIsActive && !(to === '/owner/cars' && location.search.includes('book=true'));
+    };
+
     const renderNavItem = (to, icon, label, shortcut = null, end = false, extraStyle = null) => (
-        <NavLink to={to} end={end} className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
+        <NavLink
+            to={to}
+            end={end}
+            className={({ isActive }) => `nav-item ${isNavItemActive(to, isActive) ? 'active' : ''}`}
+        >
             {({ isActive }) => (
                 <>
                     <span className="material-symbols-outlined" style={extraStyle || {}}>{icon}</span>
                     <span className="nav-label" style={extraStyle || {}}>{label}</span>
                     {shortcut && <span className="nav-shortcut-tag">{shortcut}</span>}
-                    {isActive && <span className="nav-active-pip" />}
+                    {isNavItemActive(to, isActive) && <span className="nav-active-pip" />}
                 </>
             )}
         </NavLink>

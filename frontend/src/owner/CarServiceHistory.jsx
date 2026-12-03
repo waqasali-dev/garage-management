@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import Sidebar from '../components/Sidebar';
 import StyledLoading from '../components/StyledLoading';
@@ -14,6 +14,7 @@ import CloseIcon from '@mui/icons-material/Close';
 import './CarServiceHistory.css';
 import VehicleVisual from '../components/VehicleVisual';
 import { API_BASE_URL } from '../config/api';
+import { useAuth } from '../context/AuthContext';
 import { useCurrency } from '../context/CurrencyContext';
 
 const MEDIA_TYPE_META = {
@@ -42,27 +43,43 @@ const MEDIA_TYPE_META = {
 export default function CarServiceHistory() {
     const { vin: paramVin } = useParams();
     const navigate = useNavigate();
+    const { isAdmin, isStaff } = useAuth();
     const { formatCurrency, taxPercentage } = useCurrency();
     const activeTaxRate = parseFloat(taxPercentage) || 0;
     const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
     const [vinInput, setVinInput] = useState(paramVin ? decodeURIComponent(paramVin).toUpperCase() : '');
     const [historyData, setHistoryData] = useState(null);
-    const [isLoading, setIsLoading] = useState(true);
+    const [isLoading, setIsLoading] = useState(Boolean(paramVin));
     const [errorMsg, setErrorMsg] = useState(null);
     const [activeLightboxMedia, setActiveLightboxMedia] = useState(null);
+    const fetchAbortRef = useRef(null);
+
+    useEffect(() => {
+        return () => {
+            if (fetchAbortRef.current) fetchAbortRef.current.abort();
+        };
+    }, []);
 
     const fetchHistoryForVin = async (targetVin) => {
         if (!targetVin || !targetVin.trim()) {
             setIsLoading(false);
             return;
         }
+        if (fetchAbortRef.current) {
+            fetchAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        fetchAbortRef.current = controller;
         setIsLoading(true);
         setErrorMsg(null);
         try {
-            const res = await fetch(`${API_BASE_URL}/vehicles/vin/${encodeURIComponent(targetVin.trim())}/history`);
+            const res = await fetch(
+                `${API_BASE_URL}/vehicles/vin/${encodeURIComponent(targetVin.trim())}/history`,
+                { signal: controller.signal }
+            );
             if (!res.ok) {
-                const errJson = await res.json();
+                const errJson = await res.json().catch(() => ({}));
                 setErrorMsg(errJson.error || `Vehicle with VIN ${targetVin} was not found.`);
                 setHistoryData(null);
                 return;
@@ -72,11 +89,14 @@ export default function CarServiceHistory() {
                 setHistoryData(json.data);
             }
         } catch (err) {
+            if (err.name === 'AbortError') return;
             console.error('Error fetching VIN history:', err);
             setErrorMsg(`Server connection error: ${err.message}`);
             setHistoryData(null);
         } finally {
-            setIsLoading(false);
+            if (fetchAbortRef.current === controller) {
+                setIsLoading(false);
+            }
         }
     };
 
@@ -86,17 +106,24 @@ export default function CarServiceHistory() {
             setVinInput(cleanVin);
             fetchHistoryForVin(cleanVin);
         } else {
-            // If no VIN in route, redirect to owner cars panel
-            navigate('/owner/cars', { replace: true });
+            if (fetchAbortRef.current) fetchAbortRef.current.abort();
+            setVinInput('');
+            setHistoryData(null);
+            setErrorMsg(null);
+            setIsLoading(false);
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [paramVin]);
 
     const handleSearchSubmit = (e) => {
         e.preventDefault();
-        if (vinInput.trim()) {
-            navigate(`/owner/history/${encodeURIComponent(vinInput.trim())}`);
-            fetchHistoryForVin(vinInput.trim());
+        const cleanVin = vinInput.trim().toUpperCase();
+        if (!cleanVin) return;
+        const currentParamVin = paramVin ? decodeURIComponent(paramVin).toUpperCase() : '';
+        if (cleanVin === currentParamVin) {
+            fetchHistoryForVin(cleanVin);
+        } else {
+            navigate(`/owner/history/${encodeURIComponent(cleanVin)}`);
         }
     };
 
@@ -180,6 +207,18 @@ export default function CarServiceHistory() {
                             </div>
                         )}
 
+                        {/* Empty / Search Prompt State for /owner/history */}
+                        {!isLoading && !errorMsg && !historyData && (
+                            <div className="empty-history-box">
+                                <HistoryIcon style={{ fontSize: '48px', color: 'var(--accent-yellow)' }} />
+                                <h3>Lookup Vehicle Service History by VIN</h3>
+                                <p>Enter a 17-character VIN in the search bar above or choose one of your registered vehicles.</p>
+                                <Link to="/owner/cars" className="nav-link-btn" style={{ marginTop: '8px' }}>
+                                    ← Return to Owner's Cars
+                                </Link>
+                            </div>
+                        )}
+
                         {/* Vehicle History Presentation (Only Selected Car) */}
                         {!isLoading && historyData && (
                             <>
@@ -245,7 +284,7 @@ export default function CarServiceHistory() {
                                         <div className="hero-stat-item">
                                             <span className="hero-stat-lbl">Current Garage Status</span>
                                             <span className="hero-stat-val font-mono" style={{ color: historyData.hasActiveOrder ? '#fbbf24' : '#10b981', fontSize: '15px' }}>
-                                                {historyData.hasActiveOrder ? `IN REPAIR (${historyData.activeStatus.toUpperCase()})` : 'ALL JOBS COMPLETE'}
+                                                {historyData.hasActiveOrder ? `IN REPAIR (${(historyData.activeStatus || 'active').toUpperCase()})` : 'ALL JOBS COMPLETE'}
                                             </span>
                                         </div>
                                     </div>
@@ -284,13 +323,23 @@ export default function CarServiceHistory() {
                                                         {/* Header: WO #, Date, Status */}
                                                         <div className="t-card-header">
                                                             <div className="t-header-title-group">
-                                                                <Link
-                                                                    to={`/work-orders/${wo.work_order_id}`}
-                                                                    className="t-wo-id font-mono"
-                                                                    title="View Work Order details"
-                                                                >
-                                                                    {wo.work_order_id}
-                                                                </Link>
+                                                                {isAdmin || isStaff ? (
+                                                                    <Link
+                                                                        to={
+                                                                            isAdmin
+                                                                                ? `/work-orders/${wo.work_order_id}`
+                                                                                : `/staff/work-orders/${wo.work_order_id}`
+                                                                        }
+                                                                        className="t-wo-id font-mono"
+                                                                        title="View Work Order details"
+                                                                    >
+                                                                        {wo.work_order_id}
+                                                                    </Link>
+                                                                ) : (
+                                                                    <span className="t-wo-id font-mono" style={{ cursor: 'default' }}>
+                                                                        {wo.work_order_id}
+                                                                    </span>
+                                                                )}
                                                                 <span className="t-date-tag">📅 {dateStr}</span>
                                                                 {wo.bay_assigned && (
                                                                     <span className="hero-plate-badge" style={{ fontSize: '10px' }}>
@@ -299,16 +348,16 @@ export default function CarServiceHistory() {
                                                                 )}
                                                             </div>
 
-                                                            <span className={`t-status-pill status-${wo.status === 'in_progress' ? 'in-progress' : wo.status === 'ready' ? 'ready' : wo.status === 'completed' ? 'completed' : 'received'}`}>
-                                                                {(wo.status || 'RECEIVED').replace('_', ' ')}
+                                                            <span className={`t-status-pill status-${(wo.status || 'received').replace(/_/g, '-')}`}>
+                                                                {(wo.status || 'RECEIVED').replace(/_/g, ' ')}
                                                             </span>
                                                         </div>
 
                                                         {/* Customer Observations / Diagnostics Notes */}
-                                                        {wo.notes && (
+                                                        {(wo.initial_observations || wo.notes) && (
                                                             <div className="t-complaint-box">
                                                                 <span className="t-complaint-lbl">CUSTOMER CONCERN / OBSERVATIONS:</span>
-                                                                <p className="t-complaint-txt">{wo.notes}</p>
+                                                                <p className="t-complaint-txt">{wo.initial_observations || wo.notes}</p>
                                                             </div>
                                                         )}
 
@@ -338,7 +387,7 @@ export default function CarServiceHistory() {
                                                                                         ? `${item.part_name || item.description || 'Replacement Part'} (${item.sku || 'N/A'})`
                                                                                         : (item.description || 'Mechanic Labor Service')}
                                                                                 </td>
-                                                                                <td>{parseFloat(item.quantity || 1).toFixed(item.item_type === 'part' ? 0 : 1)}</td>
+                                                                                <td>{parseFloat(item.quantity_or_hours ?? item.quantity ?? 1).toFixed(item.item_type === 'part' ? 0 : 1)}</td>
                                                                                 <td>{formatCurrency(item.unit_price || 0)}</td>
                                                                                 <td style={{ textAlign: 'right', fontWeight: '700' }}>
                                                                                     {formatCurrency(item.total_price || 0)}
@@ -398,10 +447,19 @@ export default function CarServiceHistory() {
                                                                 {wo.service_advisor_name && <span> • Advisor: {wo.service_advisor_name}</span>}
                                                             </div>
 
-                                                            <div className="t-cost-total">
-                                                                <span>TOTAL SERVICE INVOICE (INCL. {activeTaxRate}% TAX): </span>
-                                                                <span>{formatCurrency(wo.total_with_tax || (parseFloat(wo.total_cost || wo.estimated_cost || 0) * (1 + (activeTaxRate / 100))))}</span>
-                                                            </div>
+                                                            {(() => {
+                                                                const effectiveTaxRate = wo.tax_rate != null ? parseFloat(wo.tax_rate) : activeTaxRate;
+                                                                const baseSubtotal = parseFloat(wo.invoice_subtotal ?? wo.total_cost ?? wo.estimated_cost ?? 0);
+                                                                const computedTotal = wo.total_with_tax != null
+                                                                    ? parseFloat(wo.total_with_tax)
+                                                                    : baseSubtotal * (1 + effectiveTaxRate / 100);
+                                                                return (
+                                                                    <div className="t-cost-total">
+                                                                        <span>TOTAL SERVICE INVOICE ({effectiveTaxRate > 0 ? `INCL. ${effectiveTaxRate}% TAX` : 'NO TAX APPLIED'}): </span>
+                                                                        <span>{formatCurrency(computedTotal)}</span>
+                                                                    </div>
+                                                                );
+                                                            })()}
                                                         </div>
                                                     </article>
                                                 );

@@ -415,6 +415,36 @@
     color: #7dd3fc;
 }
 
+.status-diagnosed {
+    background-color: rgba(167, 139, 250, 0.15);
+    border: 1px solid #a78bfa;
+    color: #ddd6fe;
+}
+
+.status-scheduled {
+    background-color: rgba(59, 130, 246, 0.15);
+    border: 1px solid #60a5fa;
+    color: #93c5fd;
+}
+
+.status-approved {
+    background-color: rgba(245, 158, 11, 0.15);
+    border: 1px solid #f59e0b;
+    color: #fcd34d;
+}
+
+.status-quality-check {
+    background-color: rgba(14, 165, 233, 0.15);
+    border: 1px solid #0ea5e9;
+    color: #7dd3fc;
+}
+
+.status-cancelled {
+    background-color: rgba(239, 68, 68, 0.15);
+    border: 1px solid #ef4444;
+    color: #fca5a5;
+}
+
 .t-complaint-box {
     background-color: rgba(22, 30, 24, 0.6);
     border-left: 3px solid var(--accent-yellow);
