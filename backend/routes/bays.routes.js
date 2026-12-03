@@ -3,6 +3,7 @@ import pool from "../db.js";
 import { getCache, setCache, deleteCachePattern } from "../redis.js";
 import { authenticateToken, requireRole } from "../middleware/auth.js";
 import { cleanupExpiredScheduledTasks } from "../services/scheduleCleanup.js";
+import { getLocalDateAndMinutes } from "../utils/dateTime.js";
 
 const router = express.Router();
 router.use(authenticateToken);
@@ -62,7 +63,7 @@ router.get("/", async (req, res) => {
                     FROM appointments a 
                     WHERE a.bay_id = b.bay_id 
                       AND a.appointment_date = CURRENT_DATE 
-                      AND a.status NOT IN ('cancelled', 'completed')
+                      AND a.status NOT IN ('cancelled', 'completed', 'no_show')
                 ) AS today_appointments_count,
                 (
                     SELECT COUNT(*) 
@@ -238,7 +239,7 @@ router.delete("/:id", requireRole(["admin"]), async (req, res) => {
         // Guard: check if bay has future or active bookings
         const activeCheck = await pool.query(
             `SELECT COUNT(*) FROM appointments 
-             WHERE bay_id = $1 AND appointment_date >= CURRENT_DATE AND status NOT IN ('cancelled', 'completed');`,
+             WHERE bay_id = $1 AND appointment_date >= CURRENT_DATE AND status NOT IN ('cancelled', 'completed', 'no_show');`,
             [id]
         );
         if (parseInt(activeCheck.rows[0].count, 10) > 0) {
@@ -267,8 +268,15 @@ router.get("/:id/available-slots", async (req, res) => {
     const { id } = req.params;
     const { date, duration_minutes } = req.query;
 
-    if (!date) {
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
         return res.status(400).json({ error: "Query parameter 'date' (YYYY-MM-DD) is required." });
+    }
+
+    if (duration_minutes !== undefined && duration_minutes !== "") {
+        const parsedQueryDur = Number(duration_minutes);
+        if (!Number.isInteger(parsedQueryDur) || parsedQueryDur < 5 || parsedQueryDur > 720) {
+            return res.status(400).json({ error: "duration_minutes must be an integer between 5 and 720." });
+        }
     }
 
     try {
@@ -363,11 +371,13 @@ router.get("/:id/available-slots", async (req, res) => {
             }
         }
 
-        // 5. Determine interval
-        const slotInterval = parseInt(duration_minutes, 10) 
-            || bay.slot_duration_minutes 
-            || parseInt(workingHours.slot_duration_minutes, 10) 
+        // 5. Determine bounded positive slot interval (prevent infinite loop DoS)
+        const parsedQueryDur = duration_minutes !== undefined && duration_minutes !== "" ? parseInt(duration_minutes, 10) : NaN;
+        const rawInterval = (!isNaN(parsedQueryDur) ? parsedQueryDur : null)
+            || parseInt(bay.slot_duration_minutes, 10)
+            || parseInt(workingHours.slot_duration_minutes, 10)
             || 60;
+        const slotInterval = Math.max(5, Math.min(720, rawInterval));
 
         // 6. Fetch all active bookings for this bay on this date from APPOINTMENTS and SCHEDULED_TASKS
         const appointmentsQuery = `
@@ -375,6 +385,7 @@ router.get("/:id/available-slots", async (req, res) => {
                 a.appointment_id,
                 a.work_order_id,
                 a.vehicle_id,
+                a.owner_id,
                 TO_CHAR(a.start_time, 'HH24:MI') AS start_time,
                 TO_CHAR(a.end_time, 'HH24:MI') AS end_time,
                 a.service_type,
@@ -389,13 +400,14 @@ router.get("/:id/available-slots", async (req, res) => {
             LEFT JOIN car_owners o ON a.owner_id = o.owner_id
             WHERE a.bay_id = $1 
               AND a.appointment_date = $2::DATE
-              AND a.status NOT IN ('cancelled', 'completed');
+              AND a.status NOT IN ('cancelled', 'completed', 'no_show');
         `;
         const tasksQuery = `
             SELECT 
                 t.task_id,
                 t.work_order_id,
                 t.vehicle_id,
+                v.owner_id,
                 TO_CHAR(t.start_time, 'HH24:MI') AS start_time,
                 TO_CHAR(t.end_time, 'HH24:MI') AS end_time,
                 t.task_title AS service_type,
@@ -419,12 +431,13 @@ router.get("/:id/available-slots", async (req, res) => {
         ]);
 
         const bookings = [...appRes.rows, ...taskRes.rows];
+        const requesterRole = (req.user?.role || "").toLowerCase();
+        const isOwner = requesterRole === "car_owner" || requesterRole === "owner";
 
         // 7. Generate slots across each distinct shift (breaks are strictly excluded)
         const slots = [];
-        const now = new Date();
-        const isToday = now.toISOString().slice(0, 10) === date;
-        const currentMinutesToday = now.getHours() * 60 + now.getMinutes();
+        const { dateStr: todayDateStr, minutes: currentMinutesToday } = getLocalDateAndMinutes(new Date());
+        const isToday = todayDateStr === date;
 
         for (const shift of sortedShifts) {
             const shiftStartMin = timeToMinutes(shift.start);
@@ -452,6 +465,26 @@ router.get("/:id/available-slots", async (req, res) => {
                 }
 
                 const isAvailable = !isPast && !conflictBooking;
+                const isMine = Boolean(conflictBooking && req.user?.owner_id && conflictBooking.owner_id === req.user.owner_id);
+
+                let occupant = null;
+                if (conflictBooking) {
+                    if (!isOwner || isMine) {
+                        occupant = {
+                            ...(isOwner ? { is_mine: true } : {}),
+                            id: conflictBooking.appointment_id || conflictBooking.task_id,
+                            work_order_id: conflictBooking.work_order_id,
+                            license_plate: conflictBooking.license_plate,
+                            make: conflictBooking.make,
+                            model: conflictBooking.model,
+                            owner_name: conflictBooking.owner_name,
+                            service_type: conflictBooking.service_type,
+                            status: conflictBooking.status,
+                        };
+                    } else {
+                        occupant = { is_mine: false, status: "booked" };
+                    }
+                }
 
                 slots.push({
                     slot_id: `${id}_${date}_${slotStart.replace(":", "")}`,
@@ -463,16 +496,7 @@ router.get("/:id/available-slots", async (req, res) => {
                     duration_minutes: slotInterval,
                     is_available: isAvailable,
                     is_past: isPast,
-                    occupant: conflictBooking ? {
-                        id: conflictBooking.appointment_id || conflictBooking.task_id,
-                        work_order_id: conflictBooking.work_order_id,
-                        license_plate: conflictBooking.license_plate,
-                        make: conflictBooking.make,
-                        model: conflictBooking.model,
-                        owner_name: conflictBooking.owner_name,
-                        service_type: conflictBooking.service_type,
-                        status: conflictBooking.status,
-                    } : null,
+                    occupant,
                 });
             }
         }
