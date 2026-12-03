@@ -31,8 +31,8 @@ export const VEHICLE_TYPES = [
         id: 'Sports car',
         label: 'Sports Car',
         subLabel: 'Performance Coupe',
-        image: '/images/Sports car.png',
-        webp: '/images/Sports car.webp',
+        image: '/images/Sports%20car.png',
+        webp: '/images/Sports%20car.webp',
         badgeColor: '#ef4444',
         accentBg: 'rgba(239, 68, 68, 0.12)',
         borderColor: 'rgba(239, 68, 68, 0.3)',
@@ -42,8 +42,8 @@ export const VEHICLE_TYPES = [
         id: 'Pickup truck',
         label: 'Pickup Truck',
         subLabel: 'Utility / Bed',
-        image: '/images/Pickup truck.png',
-        webp: '/images/Pickup truck.webp',
+        image: '/images/Pickup%20truck.png',
+        webp: '/images/Pickup%20truck.webp',
         badgeColor: '#f59e0b',
         accentBg: 'rgba(245, 158, 11, 0.12)',
         borderColor: 'rgba(245, 158, 11, 0.3)',
@@ -64,8 +64,8 @@ export const VEHICLE_TYPES = [
         id: 'Micro car',
         label: 'Micro Car / Hatchback',
         subLabel: 'Compact City',
-        image: '/images/Micro car.png',
-        webp: '/images/Micro car.webp',
+        image: '/images/Micro%20car.png',
+        webp: '/images/Micro%20car.webp',
         badgeColor: '#06b6d4',
         accentBg: 'rgba(6, 182, 212, 0.12)',
         borderColor: 'rgba(6, 182, 212, 0.3)',
@@ -112,10 +112,10 @@ export function resolveVehicleType(typeInput, make = '', model = '') {
     if (/\b(911|corvette|mustang|camaro|ferrari|lamborghini|m2|m3|m4|m5|amg gt|gt-r|gtr|supra|r8|miata|boxster|cayman|vantage|huracan|aventador|roma|portofino|chiron|veiron|taycan|panamera)\b/i.test(combined)) {
         return 'Sports car';
     }
-    if (/\b(van|transit|sienna|odyssey|caravan|hiace|sprinter|metris|pacifica|carnival|vito|alphard|v-class|tourneo)\b/i.test(combined)) {
+    if (/\b(van|minivan|transit|sienna|odyssey|caravan|hiace|sprinter|metris|pacifica|carnival|vito|alphard|v-class|tourneo)\b/i.test(combined)) {
         return 'Van';
     }
-    if (/\b(micro|smart|mini|cooper|yaris|fiat 500|500|micra|i10|spark|picanto|beetle|twingo|fortwo|aygo|up!|polo|swift)\b/i.test(combined)) {
+    if (/\b(micro|microcar|smart\s*fortwo|mini\s*cooper|cooper|yaris|fiat\s*500|micra|i10|spark|picanto|beetle|twingo|fortwo|aygo|polo|swift|hatchback)\b/i.test(combined)) {
         return 'Micro car';
     }
 

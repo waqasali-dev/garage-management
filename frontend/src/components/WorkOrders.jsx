@@ -44,10 +44,20 @@ const resolveOrderAmount = (order) => {
     return Number.isFinite(actual) ? actual : 0;
 };
 
+const hasDangerousFormulaPrefix = (str) => {
+    for (let i = 0; i < str.length; i += 1) {
+        const code = str.charCodeAt(i);
+        if (code === 9 || code === 10 || code === 13) return true;
+        if (code <= 32) continue;
+        return '=+-@%'.includes(str[i]);
+    }
+    return false;
+};
+
 const escapeCsvCell = (val) => {
     if (val === null || val === undefined) return '""';
     let str = String(val).replace(/"/g, '""');
-    if (/^[\s\u0000-\u001F]*[=+\-@\t\r\n%]/.test(str)) {
+    if (hasDangerousFormulaPrefix(str)) {
         str = `'${str}`;
     }
     return `"${str}"`;

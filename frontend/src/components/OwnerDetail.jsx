@@ -277,7 +277,7 @@ export default function OwnerDetail() {
                                                 <div key={v.vehicle_id} className="vehicle-item-card">
                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                                                         <VehicleVisual
-                                                            vehicleType={v.vehicle_type}
+                                                            type={v.vehicle_type}
                                                             make={v.make}
                                                             model={v.model}
                                                             size="sm"
@@ -349,7 +349,7 @@ export default function OwnerDetail() {
                                                     >
                                                         <div className="wo-item-left" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                                                             <VehicleVisual
-                                                                vehicleType={wo.vehicle_type}
+                                                                type={wo.vehicle_type}
                                                                 make={wo.make}
                                                                 model={wo.model}
                                                                 size="xs"

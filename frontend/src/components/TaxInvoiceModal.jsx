@@ -577,7 +577,7 @@ Precision Garage Workshop Management System`;
                         {/* Column 2: Vehicle */}
                         <div className="meta-column" style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '10px' }}>
                             <VehicleVisual
-                                vehicleType={invoice.vehicle_type}
+                                type={invoice.vehicle_type}
                                 make={invoice.make}
                                 model={invoice.model}
                                 size="xs"

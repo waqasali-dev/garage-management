@@ -409,7 +409,7 @@ export default function Invoices() {
                                                     <td>
                                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                                             <VehicleVisual
-                                                                vehicleType={inv.vehicle_type}
+                                                                type={inv.vehicle_type}
                                                                 make={inv.make}
                                                                 model={inv.model}
                                                                 size="xs"

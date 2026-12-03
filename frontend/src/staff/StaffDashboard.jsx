@@ -372,7 +372,7 @@ export default function StaffDashboard() {
 
                                         <div className="vehicle-card-row">
                                             <VehicleVisual
-                                                vehicleType={order.vehicle_type}
+                                                type={order.vehicle_type}
                                                 make={order.make}
                                                 model={order.model}
                                                 size="sm"

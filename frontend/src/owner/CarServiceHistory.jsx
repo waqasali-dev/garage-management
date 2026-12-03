@@ -227,7 +227,7 @@ export default function CarServiceHistory() {
                                     <div className="hero-top-row">
                                         <div className="hero-vehicle-identity-stack">
                                             <VehicleVisual
-                                                vehicleType={historyData.vehicle.vehicle_type}
+                                                type={historyData.vehicle.vehicle_type}
                                                 make={historyData.vehicle.make}
                                                 model={historyData.vehicle.model}
                                                 size="lg"

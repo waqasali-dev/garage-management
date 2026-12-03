@@ -397,7 +397,7 @@ export default function StaffDetail() {
             >
                 <div className="wo-item-left">
                     <VehicleVisual
-                        vehicleType={wo.vehicle_type}
+                        type={wo.vehicle_type}
                         make={wo.make}
                         model={wo.model}
                         size="xs"
@@ -803,7 +803,7 @@ export default function StaffDetail() {
                                                 <div key={car.vehicle_id} className="managed-car-card">
                                                     <div className="car-card-header">
                                                         <VehicleVisual
-                                                            vehicleType={car.vehicle_type}
+                                                            type={car.vehicle_type}
                                                             make={car.make}
                                                             model={car.model}
                                                             size="sm"
@@ -1063,7 +1063,7 @@ export default function StaffDetail() {
                                                 {task.make && (
                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                                         <VehicleVisual
-                                                            vehicleType={task.vehicle_type}
+                                                            type={task.vehicle_type}
                                                             make={task.make}
                                                             model={task.model}
                                                             size="xs"

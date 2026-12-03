@@ -451,7 +451,7 @@ export default function Dashboard() {
                                             >
                                                 <div className="order-left-info">
                                                     <VehicleVisual
-                                                        vehicleType={wo.vehicle_type}
+                                                        type={wo.vehicle_type}
                                                         make={wo.make}
                                                         model={wo.model}
                                                         size="xs"

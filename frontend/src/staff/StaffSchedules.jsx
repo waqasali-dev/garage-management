@@ -348,7 +348,7 @@ export default function StaffSchedules() {
                                                 {(task.make || task.license_plate || task.work_order_id) && (
                                                     <div className="task-vehicle-box" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                                                         <VehicleVisual
-                                                            vehicleType={task.vehicle_type}
+                                                            type={task.vehicle_type}
                                                             make={task.make}
                                                             model={task.model}
                                                             size="xs"

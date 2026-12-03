@@ -652,7 +652,7 @@ export default function WorkOrderExecution() {
                         <div className="header-divider"></div>
                         <h2 className="header-wo-title" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                             <VehicleVisual
-                                vehicleType={order.vehicle_type}
+                                type={order.vehicle_type}
                                 make={order.make}
                                 model={order.model}
                                 size="xs"
@@ -750,7 +750,7 @@ export default function WorkOrderExecution() {
                                     </div>
                                     <div className="exec-vehicle-hero-banner">
                                         <VehicleVisual
-                                            vehicleType={order.vehicle_type}
+                                            type={order.vehicle_type}
                                             make={order.make}
                                             model={order.model}
                                             size="lg"

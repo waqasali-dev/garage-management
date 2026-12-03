@@ -424,7 +424,7 @@ export default function OwnersList() {
                                             <div className="vehicle-info-box">
                                                 {owner.vehicle && owner.vehicle !== 'No Vehicle Registered' ? (
                                                     <VehicleVisual
-                                                        vehicleType={owner.vehicleType}
+                                                        type={owner.vehicleType}
                                                         make={owner.vehicle}
                                                         size="xs"
                                                         showBadge={false}

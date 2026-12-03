@@ -793,7 +793,7 @@ export default function Scheduling() {
                                                 {task.make && (
                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '4px 0' }}>
                                                         <VehicleVisual
-                                                            vehicleType={task.vehicle_type}
+                                                            type={task.vehicle_type}
                                                             make={task.make}
                                                             model={task.model}
                                                             size="xs"
@@ -858,7 +858,7 @@ export default function Scheduling() {
                                                 </h4>
                                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '4px 0' }}>
                                                     <VehicleVisual
-                                                        vehicleType={item.vehicle_type}
+                                                        type={item.vehicle_type}
                                                         make={item.make}
                                                         model={item.model}
                                                         size="xs"
@@ -1161,7 +1161,7 @@ export default function Scheduling() {
                                         gap: '12px',
                                     }}>
                                         <VehicleVisual
-                                            vehicleType={selectedWoObj.vehicle_type}
+                                            type={selectedWoObj.vehicle_type}
                                             make={selectedWoObj.make}
                                             model={selectedWoObj.model}
                                             size="sm"
@@ -1919,7 +1919,7 @@ export default function Scheduling() {
                                             <div className="bay-detail-card-mid">
                                                 <div className="bay-detail-car-visual">
                                                     <VehicleVisual
-                                                        vehicleType={task.vehicle_type}
+                                                        type={task.vehicle_type}
                                                         make={task.make}
                                                         model={task.model}
                                                         size="sm"

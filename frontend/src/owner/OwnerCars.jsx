@@ -546,7 +546,7 @@ export default function OwnerCars() {
 
                                                 <div className="ticket-car">
                                                     <VehicleVisual
-                                                        vehicleType={apt.vehicle_type}
+                                                        type={apt.vehicle_type}
                                                         make={apt.make}
                                                         model={apt.model}
                                                         size="xs"
@@ -691,7 +691,7 @@ export default function OwnerCars() {
                                             {/* Car Visual Showcase */}
                                             <div className="v-card-hero-showcase">
                                                 <VehicleVisual
-                                                    vehicleType={vehicle.vehicle_type}
+                                                    type={vehicle.vehicle_type}
                                                     make={vehicle.make}
                                                     model={vehicle.model}
                                                     size="md"
@@ -886,7 +886,7 @@ export default function OwnerCars() {
                                 {selectedVehicleObj && !selectedVehicleObj.has_active_booking && (
                                     <div className="booking-vehicle-preview">
                                         <VehicleVisual
-                                            vehicleType={selectedVehicleObj.vehicle_type}
+                                            type={selectedVehicleObj.vehicle_type}
                                             make={selectedVehicleObj.make}
                                             model={selectedVehicleObj.model}
                                             size="sm"
@@ -1103,7 +1103,7 @@ export default function OwnerCars() {
                             <div className="cancel-modal-car-summary">
                                 <div className="cancel-modal-visual-wrap">
                                     <VehicleVisual
-                                        vehicleType={cancellingAppointment.vehicle_type}
+                                        type={cancellingAppointment.vehicle_type}
                                         make={cancellingAppointment.make}
                                         model={cancellingAppointment.model}
                                         size="sm"
