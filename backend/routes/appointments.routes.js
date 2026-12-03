@@ -4,6 +4,7 @@ import { getCache, setCache, deleteCachePattern } from "../redis.js";
 import { authenticateToken, requireRole } from "../middleware/auth.js";
 import { cleanupExpiredScheduledTasks } from "../services/scheduleCleanup.js";
 import { combineDateTime, toPgDateString, toTimeHHMM } from "../utils/dateTime.js";
+import { restoreWorkOrderInventory } from "../utils/inventoryStock.js";
 
 const router = express.Router();
 router.use(authenticateToken);
@@ -82,7 +83,7 @@ router.get("/", async (req, res) => {
 
     const { date, bay_id, vehicle_id, owner_id, status } = req.query;
     const effectiveOwnerId = isOwner ? req.user.owner_id : (owner_id || null);
-    const cacheKey = `garage:cache:appointments:${date || "all"}:${bay_id || "all"}:${effectiveOwnerId || "all"}:${status || "all"}`;
+    const cacheKey = `garage:cache:appointments:${date || "all"}:${bay_id || "all"}:${vehicle_id || "all"}:${effectiveOwnerId || "all"}:${status || "all"}`;
 
     try {
         const cached = await getCache(cacheKey);
@@ -296,9 +297,9 @@ router.post("/admin-appoint", requireRole(["admin"]), async (req, res) => {
             });
         }
 
-        // STEP 2: Verify Bay exists and is active
+        // STEP 2: Verify Bay exists and is active (lock bay row to serialize concurrent bookings)
         const bayRes = await client.query(
-            `SELECT bay_id, bay_name, opening_time, closing_time, is_active FROM workshop_bays WHERE bay_id = $1;`,
+            `SELECT bay_id, bay_name, opening_time, closing_time, is_active FROM workshop_bays WHERE bay_id = $1 FOR UPDATE;`,
             [bay_id]
         );
         if (bayRes.rows.length === 0) {
@@ -332,7 +333,7 @@ router.post("/admin-appoint", requireRole(["admin"]), async (req, res) => {
             LEFT JOIN vehicles v ON a.vehicle_id = v.vehicle_id
             WHERE a.bay_id = $1 
               AND a.appointment_date = $2::DATE
-              AND a.status NOT IN ('cancelled', 'completed')
+              AND a.status NOT IN ('cancelled', 'completed', 'no_show')
               AND (a.work_order_id IS NULL OR a.work_order_id != $5)
               AND (a.start_time < $4::TIME AND a.end_time > $3::TIME)
             UNION ALL
@@ -381,7 +382,7 @@ router.post("/admin-appoint", requireRole(["admin"]), async (req, res) => {
             FROM appointments a
             WHERE a.vehicle_id = $1
               AND a.appointment_date = $2::DATE
-              AND a.status NOT IN ('cancelled', 'completed')
+              AND a.status NOT IN ('cancelled', 'completed', 'no_show')
               AND (a.work_order_id IS NULL OR a.work_order_id != $5)
               AND (a.start_time < $4::TIME AND a.end_time > $3::TIME)
             LIMIT 1;
@@ -408,7 +409,7 @@ router.post("/admin-appoint", requireRole(["admin"]), async (req, res) => {
         await client.query(
             `UPDATE appointments 
              SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP 
-             WHERE work_order_id = $1 AND status NOT IN ('cancelled', 'completed');`,
+             WHERE work_order_id = $1 AND status NOT IN ('cancelled', 'completed', 'no_show');`,
             [work_order_id]
         );
         await client.query(
@@ -590,6 +591,9 @@ router.post("/customer-book", async (req, res) => {
 
         const resolvedOwnerId = effectiveOwnerId;
 
+        // Lock target vehicle row to serialize customer bookings for this vehicle
+        await client.query("SELECT vehicle_id FROM vehicles WHERE vehicle_id = $1 FOR UPDATE;", [vehicle.vehicle_id]);
+
         // STEP 1.5: Verify vehicle does not already have an active upcoming booking that has not passed
         const existingAppQuery = `
             SELECT 
@@ -603,7 +607,7 @@ router.post("/customer-book", async (req, res) => {
             FROM appointments a
             LEFT JOIN workshop_bays wb ON a.bay_id = wb.bay_id
             WHERE a.vehicle_id = $1
-              AND a.status NOT IN ('cancelled', 'completed')
+              AND a.status NOT IN ('cancelled', 'completed', 'no_show')
               AND (a.appointment_date > CURRENT_DATE OR (a.appointment_date = CURRENT_DATE AND a.end_time > CURRENT_TIME))
             LIMIT 1;
         `;
@@ -618,9 +622,9 @@ router.post("/customer-book", async (req, res) => {
             });
         }
 
-        // STEP 2: Verify Bay exists and is active
+        // STEP 2: Verify Bay exists and is active (lock bay row to serialize slot booking)
         const bayRes = await client.query(
-            `SELECT bay_id, bay_name, opening_time, closing_time, is_active FROM workshop_bays WHERE bay_id = $1;`,
+            `SELECT bay_id, bay_name, opening_time, closing_time, is_active FROM workshop_bays WHERE bay_id = $1 FOR UPDATE;`,
             [bay_id]
         );
         if (bayRes.rows.length === 0) {
@@ -648,7 +652,7 @@ router.post("/customer-book", async (req, res) => {
             FROM appointments
             WHERE bay_id = $1 
               AND appointment_date = $2::DATE
-              AND status NOT IN ('cancelled', 'completed')
+              AND status NOT IN ('cancelled', 'completed', 'no_show')
               AND (start_time < $4::TIME AND end_time > $3::TIME)
             UNION ALL
             SELECT 
@@ -838,13 +842,23 @@ router.patch("/:id/cancel", async (req, res) => {
             return res.status(403).json({ error: "Access denied. You cannot cancel another customer's appointment.", code: "FORBIDDEN_APPOINTMENT" });
         }
 
+        // Check linked work order status BEFORE trigger fires on appointments UPDATE
+        let wasScheduledWo = false;
+        if (app.work_order_id) {
+            const woStateRes = await client.query(
+                "SELECT status FROM work_order_data WHERE work_order_id = $1 FOR UPDATE;",
+                [app.work_order_id]
+            );
+            wasScheduledWo = woStateRes.rows[0]?.status === "scheduled";
+        }
+
         // Update appointment status to cancelled
         await client.query(
             `UPDATE appointments SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE appointment_id = $1;`,
             [id]
         );
 
-        // If linked to work order, update scheduled tasks and revert work order status
+        // If linked to work order, update scheduled tasks and revert work order status if it was scheduled
         if (app.work_order_id) {
             await client.query(
                 `UPDATE scheduled_tasks 
@@ -852,16 +866,18 @@ router.patch("/:id/cancel", async (req, res) => {
                  WHERE work_order_id = $1;`,
                 [app.work_order_id]
             );
-            await client.query(
-                `UPDATE work_order_data
-                 SET status = 'received',
-                     bay_assigned = NULL,
-                     scheduled_start = NULL,
-                     scheduled_end = NULL,
-                     updated_at = CURRENT_TIMESTAMP
-                 WHERE work_order_id = $1 AND status = 'scheduled';`,
-                [app.work_order_id]
-            );
+            if (wasScheduledWo) {
+                await client.query(
+                    `UPDATE work_order_data
+                     SET status = 'received',
+                         bay_assigned = NULL,
+                         scheduled_start = NULL,
+                         scheduled_end = NULL,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE work_order_id = $1 AND status IN ('scheduled', 'cancelled');`,
+                    [app.work_order_id]
+                );
+            }
         }
 
         await client.query("COMMIT");
@@ -943,8 +959,8 @@ router.put("/:id", requireRole(["admin"]), async (req, res) => {
             return res.status(400).json({ error: "Valid appointment date and time window (end after start) are required." });
         }
 
-        // Verify bay
-        const bayRes = await client.query("SELECT bay_name, is_active FROM workshop_bays WHERE bay_id = $1;", [targetBayId]);
+        // Verify & lock bay
+        const bayRes = await client.query("SELECT bay_name, is_active FROM workshop_bays WHERE bay_id = $1 FOR UPDATE;", [targetBayId]);
         if (bayRes.rows.length === 0) {
             await client.query("ROLLBACK");
             return res.status(404).json({ error: `Workshop bay '${targetBayId}' not found.` });
@@ -964,7 +980,7 @@ router.put("/:id", requireRole(["admin"]), async (req, res) => {
             FROM appointments a
             WHERE a.bay_id = $1 
               AND a.appointment_date = $2::DATE
-              AND a.status NOT IN ('cancelled', 'completed')
+              AND a.status NOT IN ('cancelled', 'completed', 'no_show')
               AND a.appointment_id != $5
               AND (a.start_time < $4::TIME AND a.end_time > $3::TIME)
             UNION ALL
@@ -1117,7 +1133,8 @@ router.delete("/:id", requireRole(["admin"]), async (req, res) => {
             await client.query("DELETE FROM scheduled_tasks WHERE work_order_id = $1;", [app.work_order_id]);
 
             if (delete_work_order === "true") {
-                // Delete work order line items, media, invoices, audit logs and work order
+                // Restore any allocated parts to batches before deleting items and work order
+                await restoreWorkOrderInventory(client, app.work_order_id);
                 await client.query("DELETE FROM work_order_items WHERE work_order_id = $1;", [app.work_order_id]);
                 await client.query("DELETE FROM work_order_media WHERE work_order_id = $1;", [app.work_order_id]);
                 await client.query("DELETE FROM invoice_data WHERE work_order_id = $1;", [app.work_order_id]);

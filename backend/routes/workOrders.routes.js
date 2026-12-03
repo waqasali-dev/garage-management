@@ -3,6 +3,7 @@ import pool from "../db.js";
 import { getCache, setCache, deleteCache, deleteCachePattern } from "../redis.js";
 import { authenticateToken, requireRole } from "../middleware/auth.js";
 import { cleanupExpiredScheduledTasks } from "../services/scheduleCleanup.js";
+import { restoreWorkOrderInventory, restoreWorkOrderItemInventory } from "../utils/inventoryStock.js";
 
 const router = express.Router();
 
@@ -568,53 +569,8 @@ router.delete("/:id", requireRole(["admin"]), async (req, res) => {
             });
         }
 
-        // Restore any allocated inventory parts to batches & inventory_data
-        const allocatedParts = await client.query(
-            "SELECT item_id, part_id, quantity_or_hours FROM work_order_items WHERE work_order_id = $1 AND item_type = 'part' AND part_id IS NOT NULL;",
-            [id]
-        );
-
-        for (const part of allocatedParts.rows) {
-            const allocRes = await client.query(
-                "SELECT allocation_id, batch_id, quantity FROM work_order_item_allocations WHERE item_id = $1;",
-                [part.item_id]
-            );
-            let restoredViaBatch = false;
-            if (allocRes.rows.length > 0) {
-                for (const alloc of allocRes.rows) {
-                    await client.query(
-                        `UPDATE inventory_batches 
-                         SET quantity_remaining = quantity_remaining + $1, updated_at = CURRENT_TIMESTAMP 
-                         WHERE batch_id = $2;`,
-                        [alloc.quantity, alloc.batch_id]
-                    );
-                }
-                restoredViaBatch = true;
-            } else {
-                // Fallback for legacy records
-                const latestBatch = await client.query(
-                    "SELECT batch_id FROM inventory_batches WHERE part_id = $1 ORDER BY created_at DESC LIMIT 1;",
-                    [part.part_id]
-                );
-                if (latestBatch.rows.length > 0) {
-                    await client.query(
-                        "UPDATE inventory_batches SET quantity_remaining = quantity_remaining + $1 WHERE batch_id = $2;",
-                        [Math.round(parseFloat(part.quantity_or_hours) || 1), latestBatch.rows[0].batch_id]
-                    );
-                    restoredViaBatch = true;
-                }
-            }
-
-            if (!restoredViaBatch) {
-                const qty = parseFloat(part.quantity_or_hours) || 0;
-                if (qty > 0) {
-                    await client.query(
-                        "UPDATE inventory_data SET stock_quantity = stock_quantity + $1 WHERE part_id = $2;",
-                        [qty, part.part_id]
-                    );
-                }
-            }
-        }
+        // Restore any recorded allocated inventory parts to batches
+        await restoreWorkOrderInventory(client, id);
 
         // Delete dependencies
         await client.query("DELETE FROM work_order_items WHERE work_order_id = $1;", [id]);
@@ -989,48 +945,8 @@ router.delete("/:id/items/:itemId", requireRole(["admin", "staff"]), async (req,
 
         const deletedItem = itemRes.rows[0];
 
-        if (deletedItem.item_type === "part" && deletedItem.part_id) {
-            const allocRes = await client.query(
-                "SELECT allocation_id, batch_id, quantity FROM work_order_item_allocations WHERE item_id = $1;",
-                [deletedItem.item_id]
-            );
-
-            let restoredViaBatch = false;
-            if (allocRes.rows.length > 0) {
-                for (const alloc of allocRes.rows) {
-                    await client.query(
-                        `UPDATE inventory_batches 
-                         SET quantity_remaining = quantity_remaining + $1, updated_at = CURRENT_TIMESTAMP 
-                         WHERE batch_id = $2;`,
-                        [alloc.quantity, alloc.batch_id]
-                    );
-                }
-                await client.query("DELETE FROM work_order_item_allocations WHERE item_id = $1;", [deletedItem.item_id]);
-                restoredViaBatch = true;
-            } else {
-                // Fallback for legacy records: restore to most recent batch
-                const latestBatch = await client.query(
-                    "SELECT batch_id FROM inventory_batches WHERE part_id = $1 ORDER BY created_at DESC LIMIT 1;",
-                    [deletedItem.part_id]
-                );
-                if (latestBatch.rows.length > 0) {
-                    await client.query(
-                        "UPDATE inventory_batches SET quantity_remaining = quantity_remaining + $1 WHERE batch_id = $2;",
-                        [Math.round(parseFloat(deletedItem.quantity_or_hours) || 1), latestBatch.rows[0].batch_id]
-                    );
-                    restoredViaBatch = true;
-                }
-            }
-
-            if (!restoredViaBatch) {
-                const returnQty = Math.round(parseFloat(deletedItem.quantity_or_hours) || 1);
-                await client.query(
-                    `UPDATE inventory_data 
-                     SET stock_quantity = stock_quantity + $1 
-                     WHERE part_id = $2;`,
-                    [returnQty, parseInt(deletedItem.part_id, 10)]
-                );
-            }
+        const restored = await restoreWorkOrderItemInventory(client, deletedItem);
+        if (restored) {
             await deleteCachePattern("garage:cache:inventory:*");
         }
 

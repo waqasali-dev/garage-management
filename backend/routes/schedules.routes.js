@@ -365,34 +365,52 @@ router.put("/:id", handleUpdateScheduleTask);
 // DELETE /api/schedules/:id - Delete scheduled task (Admin only)
 router.delete("/:id", requireRole(["admin"]), async (req, res) => {
     const { id } = req.params;
+    const client = await pool.connect();
 
     try {
-        const result = await pool.query("DELETE FROM scheduled_tasks WHERE task_id = $1 RETURNING *;", [id]);
+        await client.query("BEGIN");
+
+        const result = await client.query("DELETE FROM scheduled_tasks WHERE task_id = $1 RETURNING *;", [id]);
         if (result.rows.length === 0) {
+            await client.query("ROLLBACK");
             return res.status(404).json({ error: "Scheduled task not found" });
         }
         const task = result.rows[0];
 
         if (task.work_order_id) {
-            // Mark linked appointment as cancelled
-            await pool.query("UPDATE appointments SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE work_order_id = $1;", [task.work_order_id]);
-
-            // Revert work order if it was scheduled
-            await pool.query(
-                `UPDATE work_order_data
-                 SET status = 'received',
-                     bay_assigned = NULL,
-                     scheduled_start = NULL,
-                     scheduled_end = NULL,
-                     updated_at = CURRENT_TIMESTAMP
-                 WHERE work_order_id = $1 AND status = 'scheduled';`,
+            const woStateRes = await client.query(
+                "SELECT status FROM work_order_data WHERE work_order_id = $1 FOR UPDATE;",
                 [task.work_order_id]
             );
+            const wasScheduledWo = woStateRes.rows[0]?.status === "scheduled";
+
+            // Mark linked appointment as cancelled (may trigger fn_sync_appointment_to_work_order)
+            await client.query(
+                "UPDATE appointments SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE work_order_id = $1 AND status NOT IN ('cancelled', 'completed', 'no_show');",
+                [task.work_order_id]
+            );
+
+            // Revert work order if it was scheduled before trigger fired
+            if (wasScheduledWo) {
+                await client.query(
+                    `UPDATE work_order_data
+                     SET status = 'received',
+                         bay_assigned = NULL,
+                         scheduled_start = NULL,
+                         scheduled_end = NULL,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE work_order_id = $1 AND status IN ('scheduled', 'cancelled');`,
+                    [task.work_order_id]
+                );
+            }
         }
+
+        await client.query("COMMIT");
 
         await deleteCachePattern("garage:cache:appointments:*");
         await deleteCachePattern("garage:cache:schedules:*");
         await deleteCachePattern("garage:cache:workorder:*");
+        await deleteCachePattern("garage:cache:workorders:*");
         await deleteCachePattern("garage:cache:vehicle:*");
         await deleteCachePattern("garage:cache:vehicles:*");
         await deleteCachePattern("garage:cache:owner:*");
@@ -400,8 +418,11 @@ router.delete("/:id", requireRole(["admin"]), async (req, res) => {
 
         res.json({ success: true, message: "Scheduled task deleted and bay slot freed", data: task });
     } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
         console.error("Error deleting scheduled task:", err);
         res.status(500).json({ error: "Failed to delete scheduled task", details: err.message });
+    } finally {
+        client.release();
     }
 });
 
