@@ -7,6 +7,99 @@ import { restoreWorkOrderInventory, restoreWorkOrderItemInventory } from "../uti
 
 const router = express.Router();
 
+/**
+ * Resolves the staff ID recorded in audit logs; staff callers cannot impersonate another staff member.
+ */
+const resolveActingStaffId = (req, bodyStaffId) => {
+    if (req.user?.role === "staff") {
+        const tokenStaffId = parseInt(req.user.staff_id, 10);
+        return Number.isInteger(tokenStaffId) ? tokenStaffId : null;
+    }
+    if (bodyStaffId !== undefined && bodyStaffId !== null && bodyStaffId !== "") {
+        const parsed = parseInt(bodyStaffId, 10);
+        return Number.isInteger(parsed) ? parsed : null;
+    }
+    const tokenStaffId = parseInt(req.user?.staff_id, 10);
+    return Number.isInteger(tokenStaffId) ? tokenStaffId : null;
+};
+
+/**
+ * Ensures the target work order exists and is not in a terminal/locked status before mutating it.
+ */
+const assertWorkOrderMutable = async (db, id, { lock = false } = {}) => {
+    const suffix = lock ? " FOR UPDATE" : "";
+    const checkRes = await db.query(
+        `SELECT work_order_id, status FROM work_order_data WHERE work_order_id = $1${suffix};`,
+        [id]
+    );
+    if (checkRes.rows.length === 0) {
+        const err = new Error("Work order not found");
+        err.statusCode = 404;
+        throw err;
+    }
+    const currentStatus = checkRes.rows[0].status;
+    if (currentStatus === "completed") {
+        const err = new Error("Completed work orders are permanently locked against modifications.");
+        err.statusCode = 403;
+        err.code = "WORK_ORDER_COMPLETED_LOCKED";
+        throw err;
+    }
+    if (currentStatus === "cancelled") {
+        const err = new Error("Cancelled work orders cannot be modified unless reopened first.");
+        err.statusCode = 400;
+        err.code = "WORK_ORDER_CANCELLED_LOCKED";
+        throw err;
+    }
+    return checkRes.rows[0];
+};
+
+/**
+ * Invalidates canonical work-order detail/list caches and selected dependent module caches.
+ */
+const invalidateWorkOrderCaches = async (
+    id,
+    {
+        includeInventory = false,
+        includeSchedule = false,
+        includeInvoices = false,
+        includeStaff = false,
+        includeOwners = true,
+    } = {}
+) => {
+    const clean = String(id || "").trim();
+    const upper = clean.toUpperCase();
+    const ops = [
+        deleteCache(`garage:cache:workorder:details:${upper}`),
+        deleteCachePattern("garage:cache:workorders:*"),
+        deleteCachePattern("garage:cache:dashboard:*"),
+        deleteCachePattern("garage:cache:owner:vehicles:*"),
+        deleteCachePattern("garage:cache:vehicle:*"),
+    ];
+    if (clean && clean !== upper) {
+        ops.push(deleteCache(`garage:cache:workorder:details:${clean}`));
+    }
+    if (includeOwners) {
+        ops.push(deleteCachePattern("garage:cache:owners:*"));
+    }
+    if (includeInventory) {
+        ops.push(deleteCachePattern("garage:cache:inventory:*"));
+    }
+    if (includeSchedule) {
+        ops.push(
+            deleteCachePattern("garage:cache:schedules:*"),
+            deleteCachePattern("garage:cache:appointments:*"),
+            deleteCachePattern("garage:cache:bays:*")
+        );
+    }
+    if (includeInvoices) {
+        ops.push(deleteCachePattern("garage:cache:invoice*"));
+    }
+    if (includeStaff) {
+        ops.push(deleteCachePattern("garage:cache:staff:*"));
+    }
+    await Promise.all(ops);
+};
+
 // ==========================================
 // VEHICLE INTAKE & WORK ORDER GENERATION
 // ==========================================
@@ -525,6 +618,9 @@ router.post("/:id/notes", requireRole(["admin", "staff"]), async (req, res) => {
     }
 
     try {
+        await assertWorkOrderMutable(pool, id);
+        const actingStaffId = resolveActingStaffId(req, staff_id);
+
         const query = `
             INSERT INTO audit_logs (work_order_id, staff_id, event_type, description, payload_json)
             VALUES ($1, $2, 'NOTE_ADDED', $3, $4)
@@ -532,15 +628,18 @@ router.post("/:id/notes", requireRole(["admin", "staff"]), async (req, res) => {
         `;
         const result = await pool.query(query, [
             id,
-            staff_id ? parseInt(staff_id, 10) : null,
+            actingStaffId,
             note.trim(),
             JSON.stringify({ type: "INTERNAL_NOTE" }),
         ]);
 
-        await deleteCache(`garage:cache:workorder:details:${id}`);
+        await invalidateWorkOrderCaches(id, { includeOwners: false });
 
         res.status(201).json({ success: true, message: "Note added to activity log", data: result.rows[0] });
     } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+        }
         console.error("Error adding note:", err);
         res.status(500).json({ error: "Failed to add note", details: err.message });
     }
@@ -588,17 +687,12 @@ router.delete("/:id", requireRole(["admin"]), async (req, res) => {
         await client.query("COMMIT");
 
         // Flush caches
-        await deleteCache(`garage:cache:workorder:details:${id}`);
-        await deleteCachePattern("garage:cache:workorders:*");
-        await deleteCachePattern("garage:cache:dashboard:*");
-        await deleteCachePattern("garage:cache:inventory:*");
-        await deleteCachePattern("garage:cache:schedules:*");
-        await deleteCachePattern("garage:cache:appointments:*");
-        await deleteCachePattern("garage:cache:bays:*");
-        await deleteCachePattern("garage:cache:owner:vehicles:*");
-        await deleteCachePattern("garage:cache:vehicle:*");
-        await deleteCachePattern("garage:cache:owners:*");
-        await deleteCachePattern("garage:cache:staff:*");
+        await invalidateWorkOrderCaches(id, {
+            includeInventory: true,
+            includeSchedule: true,
+            includeInvoices: true,
+            includeStaff: true,
+        });
 
         res.json({
             success: true,
@@ -618,28 +712,44 @@ router.patch("/:id/status", requireRole(["admin", "staff"]), async (req, res) =>
     const { id } = req.params;
     const { status, staff_id, notes } = req.body;
 
-    const validStatuses = ["received", "scheduled", "diagnosed", "in_progress", "ready", "completed", "cancelled"];
+    const validStatuses = [
+        "received",
+        "scheduled",
+        "diagnosed",
+        "approved",
+        "in_progress",
+        "quality_check",
+        "ready",
+        "completed",
+        "cancelled",
+    ];
     if (!validStatuses.includes(status)) {
         return res.status(400).json({ error: `Invalid status. Must be one of: ${validStatuses.join(", ")}` });
     }
 
     const VALID_TRANSITIONS = {
-        received: ["scheduled", "diagnosed", "in_progress", "cancelled"],
-        scheduled: ["received", "diagnosed", "in_progress", "cancelled"],
-        diagnosed: ["scheduled", "in_progress", "received", "cancelled"],
-        in_progress: ["ready", "diagnosed", "cancelled"],
-        ready: ["completed", "in_progress", "cancelled"],
+        received: ["scheduled", "diagnosed", "approved", "in_progress", "cancelled"],
+        scheduled: ["received", "diagnosed", "approved", "in_progress", "cancelled"],
+        diagnosed: ["scheduled", "approved", "in_progress", "received", "cancelled"],
+        approved: ["diagnosed", "in_progress", "scheduled", "received", "cancelled"],
+        in_progress: ["quality_check", "ready", "diagnosed", "approved", "cancelled"],
+        quality_check: ["in_progress", "ready", "cancelled"],
+        ready: ["completed", "quality_check", "in_progress", "cancelled"],
         completed: [], // Permanently locked: Once vehicle is picked up (completed), status can never be changed
         cancelled: ["received", "scheduled"],
     };
 
+    const client = await pool.connect();
     try {
-        const currentRes = await pool.query(
-            "SELECT status FROM work_order_data WHERE work_order_id = $1;",
+        await client.query("BEGIN");
+
+        const currentRes = await client.query(
+            "SELECT status FROM work_order_data WHERE work_order_id = $1 FOR UPDATE;",
             [id]
         );
 
         if (currentRes.rows.length === 0) {
+            await client.query("ROLLBACK");
             return res.status(404).json({ error: "Work order not found" });
         }
 
@@ -647,6 +757,7 @@ router.patch("/:id/status", requireRole(["admin", "staff"]), async (req, res) =>
 
         // Hard lock: Neither admin nor anyone else can change the status once car is picked up (completed)
         if (currentStatus === "completed") {
+            await client.query("ROLLBACK");
             return res.status(403).json({
                 error: "This work order has already been marked as 'Completed (Car Picked Up)'. The status is permanently locked and cannot be changed by anyone.",
                 code: "WORK_ORDER_COMPLETED_LOCKED",
@@ -656,13 +767,14 @@ router.patch("/:id/status", requireRole(["admin", "staff"]), async (req, res) =>
         if (currentStatus !== status) {
             const allowed = VALID_TRANSITIONS[currentStatus] || [];
             if (!allowed.includes(status)) {
+                await client.query("ROLLBACK");
                 return res.status(400).json({
                     error: `Invalid transition from '${currentStatus}' to '${status}'. Allowed next stages: ${allowed.join(", ") || "none"}.`,
                 });
             }
         }
 
-        const result = await pool.query(
+        const result = await client.query(
             `UPDATE work_order_data 
              SET status = $1, updated_at = CURRENT_TIMESTAMP 
              WHERE work_order_id = $2 
@@ -671,22 +783,22 @@ router.patch("/:id/status", requireRole(["admin", "staff"]), async (req, res) =>
         );
 
         // Keep linked scheduled_tasks synchronized with work order progression
-        if (["in_progress", "diagnosed"].includes(status)) {
-            await pool.query(
+        if (["in_progress", "diagnosed", "approved", "quality_check"].includes(status)) {
+            await client.query(
                 `UPDATE scheduled_tasks
                  SET status = 'in_progress', updated_at = CURRENT_TIMESTAMP
                  WHERE work_order_id = $1 AND status = 'scheduled';`,
                 [id]
             );
         } else if (["ready", "completed"].includes(status)) {
-            await pool.query(
+            await client.query(
                 `UPDATE scheduled_tasks
                  SET status = 'completed', updated_at = CURRENT_TIMESTAMP
                  WHERE work_order_id = $1 AND status IN ('scheduled', 'in_progress');`,
                 [id]
             );
         } else if (status === "cancelled") {
-            await pool.query(
+            await client.query(
                 `UPDATE scheduled_tasks
                  SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
                  WHERE work_order_id = $1 AND status IN ('scheduled', 'in_progress');`,
@@ -695,31 +807,33 @@ router.patch("/:id/status", requireRole(["admin", "staff"]), async (req, res) =>
         }
 
         // Audit Log
-        await pool.query(
+        const actingStaffId = resolveActingStaffId(req, staff_id);
+        await client.query(
             `INSERT INTO audit_logs (work_order_id, staff_id, event_type, description, payload_json)
              VALUES ($1, $2, 'STATUS_CHANGE', $3, $4);`,
             [
                 id,
-                staff_id || null,
+                actingStaffId,
                 `Work Order ${id} transitioned from '${currentStatus.toUpperCase()}' to '${status.toUpperCase()}'`,
                 JSON.stringify({ previous_status: currentStatus, new_status: status, notes: notes || null }),
             ]
         );
 
-        await deleteCachePattern("garage:cache:workorders:*");
-        await deleteCache(`garage:cache:workorder:details:${id}`);
-        await deleteCachePattern("garage:cache:schedules:*");
-        await deleteCachePattern("garage:cache:appointments:*");
-        await deleteCachePattern("garage:cache:bays:*");
-        await deleteCachePattern("garage:cache:owner:vehicles:*");
-        await deleteCachePattern("garage:cache:vehicle:*");
-        await deleteCachePattern("garage:cache:dashboard:*");
-        await deleteCachePattern("garage:cache:staff:*");
+        await client.query("COMMIT");
+
+        await invalidateWorkOrderCaches(id, {
+            includeSchedule: true,
+            includeStaff: true,
+            includeInvoices: true,
+        });
 
         res.json({ success: true, message: `Status updated to ${status}`, data: result.rows[0] });
     } catch (err) {
+        await client.query("ROLLBACK");
         console.error("Error updating work order status:", err);
         res.status(500).json({ error: "Failed to update status", details: err.message });
+    } finally {
+        client.release();
     }
 });
 
@@ -744,7 +858,19 @@ router.patch("/:id/details", requireRole(["admin", "staff"]), async (req, res) =
         return res.status(400).json({ error: "Invalid staff or advisor ID." });
     }
 
+    let parsedEstimatedCost = null;
+    if (estimated_cost !== undefined && estimated_cost !== null && estimated_cost !== "") {
+        parsedEstimatedCost = parseFloat(estimated_cost);
+        if (!Number.isFinite(parsedEstimatedCost) || parsedEstimatedCost < 0) {
+            return res.status(400).json({ error: "estimated_cost must be a valid non-negative number." });
+        }
+    }
+
+    const client = await pool.connect();
     try {
+        await client.query("BEGIN");
+        await assertWorkOrderMutable(client, id, { lock: true });
+
         const query = `
             UPDATE work_order_data 
             SET 
@@ -757,65 +883,135 @@ router.patch("/:id/details", requireRole(["admin", "staff"]), async (req, res) =
             WHERE work_order_id = $9
             RETURNING *;
         `;
-        const result = await pool.query(query, [
+        const result = await client.query(query, [
             hasBay,
             cleanBay,
             hasStaff,
             parsedStaff,
             hasAdvisor,
             parsedAdvisor,
-            estimated_cost !== undefined ? parseFloat(estimated_cost) : null,
+            parsedEstimatedCost,
             initial_observations !== undefined ? initial_observations : null,
             id,
         ]);
 
-        if (result.rows.length === 0) {
-            return res.status(404).json({ error: "Work order not found" });
-        }
+        await client.query("COMMIT");
 
-        await deleteCachePattern("garage:cache:workorders:*");
-        await deleteCache(`garage:cache:workorder:details:${id}`);
-        await deleteCachePattern("garage:cache:staff:*");
+        await invalidateWorkOrderCaches(id, {
+            includeStaff: true,
+            includeSchedule: hasBay,
+            includeOwners: false,
+        });
 
         res.json({ success: true, message: "Work order details updated", data: result.rows[0] });
     } catch (err) {
+        await client.query("ROLLBACK");
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+        }
         console.error("Error updating work order details:", err);
         res.status(500).json({ error: "Failed to update work order details", details: err.message });
+    } finally {
+        client.release();
     }
 });
 
 // Line Items Management
 router.post("/:id/items", requireRole(["admin", "staff"]), async (req, res) => {
     const { id } = req.params;
-    let { item_type, part_id, description, quantity_or_hours, unit_price } = req.body;
+    const { item_type, part_id, description, quantity_or_hours, unit_price } = req.body;
 
-    let price = parseFloat(unit_price);
-    if ((isNaN(price) || price === null || unit_price === undefined || unit_price === '') && item_type === 'part' && part_id) {
-        // Query next selling price according to shop FIFO/LIFO/Normal valuation method
-        const settRes = await pool.query("SELECT COALESCE(valuation_method, 'fifo') AS valuation_method FROM workshop_settings WHERE id = 1");
-        const vMethod = settRes.rows[0]?.valuation_method || 'fifo';
-        const batchOrder = vMethod === 'lifo' ? 'ORDER BY created_at DESC, batch_id DESC' : 'ORDER BY created_at ASC, batch_id ASC';
-        const batchRes = await pool.query(
-            `SELECT selling_price FROM inventory_batches WHERE part_id = $1 AND quantity_remaining > 0 ${batchOrder} LIMIT 1;`,
-            [part_id]
-        );
-        if (batchRes.rows.length > 0) {
-            price = parseFloat(batchRes.rows[0].selling_price);
-        } else {
-            const partRes = await pool.query("SELECT selling_price FROM inventory_data WHERE part_id = $1;", [part_id]);
-            price = parseFloat(partRes.rows[0]?.selling_price || 0);
-        }
+    const cleanDescription = String(description || "").trim();
+    if (!["part", "labor"].includes(item_type) || !cleanDescription) {
+        return res.status(400).json({ error: "Valid item_type ('part' or 'labor') and description are required." });
     }
 
-    if (!item_type || !description || isNaN(price)) {
-        return res.status(400).json({ error: "item_type, description, and valid unit_price are required." });
+    const hasPartId = part_id !== undefined && part_id !== null && part_id !== "";
+    const parsedPartId = hasPartId ? parseInt(part_id, 10) : null;
+    if (hasPartId && (!Number.isInteger(parsedPartId) || parsedPartId <= 0)) {
+        return res.status(400).json({ error: "Invalid part_id." });
+    }
+
+    const rawQty = quantity_or_hours === undefined || quantity_or_hours === null || quantity_or_hours === ""
+        ? 1
+        : parseFloat(quantity_or_hours);
+    if (!Number.isFinite(rawQty) || rawQty <= 0) {
+        return res.status(400).json({ error: "quantity_or_hours must be greater than zero." });
+    }
+    if (item_type === "part" && parsedPartId && !Number.isInteger(rawQty)) {
+        return res.status(400).json({ error: "Inventory part quantity must be a whole positive integer." });
+    }
+
+    const hasExplicitPrice = unit_price !== undefined && unit_price !== null && unit_price !== "";
+    let resolvedPrice = hasExplicitPrice ? parseFloat(unit_price) : NaN;
+    if (hasExplicitPrice && (!Number.isFinite(resolvedPrice) || resolvedPrice < 0)) {
+        return res.status(400).json({ error: "unit_price must be a valid non-negative number." });
+    }
+    if (!hasExplicitPrice && !(item_type === "part" && parsedPartId)) {
+        return res.status(400).json({ error: "unit_price is required for labor and non-catalog items." });
     }
 
     const client = await pool.connect();
     try {
         await client.query("BEGIN");
+        await assertWorkOrderMutable(client, id, { lock: true });
 
-        const qty = parseFloat(quantity_or_hours) || 1.0;
+        let valuationMethod = "fifo";
+        let lockedBatches = [];
+        let partRow = null;
+
+        if (item_type === "part" && parsedPartId) {
+            const partRes = await client.query(
+                "SELECT part_id, part_name, stock_quantity, selling_price FROM inventory_data WHERE part_id = $1 FOR UPDATE;",
+                [parsedPartId]
+            );
+            if (partRes.rows.length === 0) {
+                await client.query("ROLLBACK");
+                return res.status(404).json({ error: "Selected part was not found in inventory." });
+            }
+            partRow = partRes.rows[0];
+
+            const settRes = await client.query(
+                "SELECT COALESCE(valuation_method, 'fifo') AS valuation_method FROM workshop_settings WHERE id = 1;"
+            );
+            valuationMethod = settRes.rows[0]?.valuation_method || "fifo";
+
+            const orderClause = valuationMethod === "lifo"
+                ? "ORDER BY created_at DESC, batch_id DESC"
+                : "ORDER BY created_at ASC, batch_id ASC";
+
+            const batchesRes = await client.query(
+                `SELECT batch_id, quantity_remaining, unit_cost, selling_price 
+                 FROM inventory_batches 
+                 WHERE part_id = $1 AND quantity_remaining > 0 
+                 ${orderClause} 
+                 FOR UPDATE;`,
+                [parsedPartId]
+            );
+            lockedBatches = batchesRes.rows;
+
+            const batchStock = lockedBatches.reduce((sum, b) => sum + Number(b.quantity_remaining || 0), 0);
+            const availableStock = lockedBatches.length > 0
+                ? batchStock
+                : Number(partRow.stock_quantity || 0);
+
+            if (availableStock < rawQty) {
+                await client.query("ROLLBACK");
+                return res.status(400).json({
+                    error: `Insufficient stock for '${partRow.part_name}'. Available: ${availableStock}, requested: ${rawQty}.`,
+                });
+            }
+
+            if (!hasExplicitPrice) {
+                if (valuationMethod === "normal") {
+                    resolvedPrice = parseFloat(partRow.selling_price || 0);
+                } else if (lockedBatches.length > 0) {
+                    resolvedPrice = parseFloat(lockedBatches[0].selling_price);
+                } else {
+                    resolvedPrice = parseFloat(partRow.selling_price || 0);
+                }
+            }
+        }
 
         const insertItemQuery = `
             INSERT INTO work_order_items (
@@ -832,41 +1028,18 @@ router.post("/:id/items", requireRole(["admin", "staff"]), async (req, res) => {
         const itemResult = await client.query(insertItemQuery, [
             id,
             item_type,
-            part_id ? parseInt(part_id, 10) : null,
-            description.trim(),
-            qty,
-            price,
+            parsedPartId,
+            cleanDescription,
+            rawQty,
+            resolvedPrice,
         ]);
 
-        // If it's a part, decrement inventory stock and allocate from batches according to FIFO/LIFO/Normal
-        if (item_type === "part" && part_id) {
-            const pId = parseInt(part_id, 10);
-            let neededQty = Math.round(qty);
-
-            // 1. Get workshop valuation method
-            const settRes = await client.query(
-                "SELECT COALESCE(valuation_method, 'fifo') AS valuation_method FROM workshop_settings WHERE id = 1"
-            );
-            const valuationMethod = settRes.rows[0]?.valuation_method || 'fifo';
-
-            // 2. Fetch active batches
-            // LIFO: newest first (created_at DESC)
-            // FIFO/Normal: oldest first (created_at ASC)
-            const orderClause = valuationMethod === 'lifo' 
-                ? 'ORDER BY created_at DESC, batch_id DESC' 
-                : 'ORDER BY created_at ASC, batch_id ASC';
-
-            const batchesRes = await client.query(
-                `SELECT batch_id, quantity_remaining, unit_cost, selling_price 
-                 FROM inventory_batches 
-                 WHERE part_id = $1 AND quantity_remaining > 0 
-                 ${orderClause} 
-                 FOR UPDATE;`,
-                [pId]
-            );
-
+        // Allocate from locked batches (or fall back to unbatched catalog stock when no batches exist)
+        if (item_type === "part" && parsedPartId) {
+            let neededQty = rawQty;
             let allocatedFromBatches = false;
-            for (const batch of batchesRes.rows) {
+
+            for (const batch of lockedBatches) {
                 if (neededQty <= 0) break;
                 const deduct = Math.min(neededQty, batch.quantity_remaining);
 
@@ -887,19 +1060,17 @@ router.post("/:id/items", requireRole(["admin", "staff"]), async (req, res) => {
                 allocatedFromBatches = true;
             }
 
-            // When batches are updated, trg_sync_inventory_batch_stock synchronizes inventory_data.stock_quantity automatically
+            // Only decrement inventory_data directly when no inventory_batches exist (otherwise trg_sync_inventory_batch_stock syncs it)
             if (!allocatedFromBatches) {
                 await client.query(
                     `UPDATE inventory_data 
-                     SET stock_quantity = GREATEST(stock_quantity - $1, 0) 
+                     SET stock_quantity = stock_quantity - $1 
                      WHERE part_id = $2;`,
-                    [Math.round(qty), pId]
+                    [rawQty, parsedPartId]
                 );
             }
-            await deleteCachePattern("garage:cache:inventory:*");
         }
 
-        // Recalculate total_cost on work_order_data
         // 3NF Automated Sync: Total cost and pending invoice are updated atomically by database trigger
         const totalResult = await client.query(
             "SELECT total_cost FROM work_order_data WHERE work_order_id = $1;",
@@ -908,12 +1079,10 @@ router.post("/:id/items", requireRole(["admin", "staff"]), async (req, res) => {
 
         await client.query("COMMIT");
 
-        await deleteCachePattern("garage:cache:workorders:*");
-        await deleteCache(`garage:cache:workorder:details:${id}`);
-        await deleteCachePattern("garage:cache:invoices:*");
-        await deleteCachePattern("garage:cache:owner:vehicles:*");
-        await deleteCachePattern("garage:cache:vehicle:*");
-        await deleteCachePattern("garage:cache:owners:*");
+        await invalidateWorkOrderCaches(id, {
+            includeInventory: item_type === "part" && Boolean(parsedPartId),
+            includeInvoices: true,
+        });
 
         res.status(201).json({
             success: true,
@@ -923,6 +1092,9 @@ router.post("/:id/items", requireRole(["admin", "staff"]), async (req, res) => {
         });
     } catch (err) {
         await client.query("ROLLBACK");
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+        }
         console.error("Error adding work order item:", err);
         res.status(500).json({ error: "Failed to add work order item", details: err.message });
     } finally {
@@ -932,14 +1104,19 @@ router.post("/:id/items", requireRole(["admin", "staff"]), async (req, res) => {
 
 router.delete("/:id/items/:itemId", requireRole(["admin", "staff"]), async (req, res) => {
     const { id, itemId } = req.params;
+    const parsedItemId = parseInt(itemId, 10);
+    if (!Number.isInteger(parsedItemId) || parsedItemId <= 0) {
+        return res.status(400).json({ error: "Invalid item ID." });
+    }
 
     const client = await pool.connect();
     try {
         await client.query("BEGIN");
+        await assertWorkOrderMutable(client, id, { lock: true });
 
         const itemRes = await client.query(
-            "SELECT * FROM work_order_items WHERE item_id = $1 AND work_order_id = $2;",
-            [parseInt(itemId, 10), id]
+            "SELECT * FROM work_order_items WHERE item_id = $1 AND work_order_id = $2 FOR UPDATE;",
+            [parsedItemId, id]
         );
 
         if (itemRes.rows.length === 0) {
@@ -948,16 +1125,12 @@ router.delete("/:id/items/:itemId", requireRole(["admin", "staff"]), async (req,
         }
 
         const deletedItem = itemRes.rows[0];
-
         const restored = await restoreWorkOrderItemInventory(client, deletedItem);
-        if (restored) {
-            await deleteCachePattern("garage:cache:inventory:*");
-        }
 
         // Delete the item record now that allocations have been safely restored to batches
         await client.query(
             "DELETE FROM work_order_items WHERE item_id = $1 AND work_order_id = $2;",
-            [parseInt(itemId, 10), id]
+            [parsedItemId, id]
         );
 
         // 3NF Automated Sync: Total cost and pending invoice are updated atomically by database trigger
@@ -968,12 +1141,10 @@ router.delete("/:id/items/:itemId", requireRole(["admin", "staff"]), async (req,
 
         await client.query("COMMIT");
 
-        await deleteCachePattern("garage:cache:workorders:*");
-        await deleteCache(`garage:cache:workorder:details:${id}`);
-        await deleteCachePattern("garage:cache:invoices:*");
-        await deleteCachePattern("garage:cache:owner:vehicles:*");
-        await deleteCachePattern("garage:cache:vehicle:*");
-        await deleteCachePattern("garage:cache:owners:*");
+        await invalidateWorkOrderCaches(id, {
+            includeInventory: restored,
+            includeInvoices: true,
+        });
 
         res.json({
             success: true,
@@ -982,6 +1153,9 @@ router.delete("/:id/items/:itemId", requireRole(["admin", "staff"]), async (req,
         });
     } catch (err) {
         await client.query("ROLLBACK");
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+        }
         console.error("Error deleting line item:", err);
         res.status(500).json({ error: "Failed to remove line item", details: err.message });
     } finally {
@@ -1050,6 +1224,8 @@ router.post("/:id/media", requireRole(["admin", "staff"]), async (req, res) => {
     const sanitizedType = validTypes.includes(file_type) ? file_type : "vehicle_condition";
 
     try {
+        await assertWorkOrderMutable(pool, id);
+
         const query = `
             INSERT INTO work_order_media (work_order_id, file_url, file_type)
             VALUES ($1, $2, $3)
@@ -1057,12 +1233,13 @@ router.post("/:id/media", requireRole(["admin", "staff"]), async (req, res) => {
         `;
         const result = await pool.query(query, [id, file_url.trim(), sanitizedType]);
 
-        await deleteCache(`garage:cache:workorder:details:${id}`);
-        await deleteCachePattern("garage:cache:workorders:*");
-        await deleteCachePattern("garage:cache:vehicle:*");
+        await invalidateWorkOrderCaches(id, { includeOwners: false });
 
         res.status(201).json({ success: true, message: "Media attached successfully", data: result.rows[0] });
     } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+        }
         console.error("Error attaching media:", err);
         res.status(500).json({ error: "Failed to attach media", details: err.message });
     }
@@ -1070,25 +1247,32 @@ router.post("/:id/media", requireRole(["admin", "staff"]), async (req, res) => {
 
 router.delete("/:id/media/:mediaId", requireRole(["admin", "staff"]), async (req, res) => {
     const { id, mediaId } = req.params;
+    const parsedMediaId = parseInt(mediaId, 10);
+    if (!Number.isInteger(parsedMediaId) || parsedMediaId <= 0) {
+        return res.status(400).json({ error: "Invalid media ID." });
+    }
 
     try {
+        await assertWorkOrderMutable(pool, id);
+
         const query = `
             DELETE FROM work_order_media
             WHERE media_id = $1 AND work_order_id = $2
             RETURNING *;
         `;
-        const result = await pool.query(query, [parseInt(mediaId, 10), id]);
+        const result = await pool.query(query, [parsedMediaId, id]);
 
         if (result.rows.length === 0) {
             return res.status(404).json({ error: "Media item not found." });
         }
 
-        await deleteCache(`garage:cache:workorder:details:${id}`);
-        await deleteCachePattern("garage:cache:workorders:*");
-        await deleteCachePattern("garage:cache:vehicle:*");
+        await invalidateWorkOrderCaches(id, { includeOwners: false });
 
         res.json({ success: true, message: "Media removed successfully", data: result.rows[0] });
     } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+        }
         console.error("Error removing media:", err);
         res.status(500).json({ error: "Failed to remove media", details: err.message });
     }
