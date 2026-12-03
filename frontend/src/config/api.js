@@ -29,15 +29,37 @@ export const API_BASE_URL = rawUrl
 
 const inFlightRequests = new Map();
 
+const cloneResponseSafely = (res) => (res && typeof res.clone === 'function' ? res.clone() : res);
+
+const isBinaryOrStreamBody = (body) => {
+    if (!body) return false;
+    if (typeof FormData !== 'undefined' && body instanceof FormData) return true;
+    if (typeof Blob !== 'undefined' && body instanceof Blob) return true;
+    if (typeof ArrayBuffer !== 'undefined' && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) return true;
+    if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return true;
+    return typeof ReadableStream !== 'undefined' && body instanceof ReadableStream;
+};
+
+const serializeBodyForSignature = (body) => {
+    if (!body) return '';
+    if (typeof body === 'string') return body;
+    try {
+        return JSON.stringify(body);
+    } catch (_) {
+        return String(Date.now());
+    }
+};
+
 if (typeof window !== 'undefined' && window.fetch) {
     const originalFetch = window.fetch.bind(window);
 
     window.fetch = async function (input, init = {}) {
-        const method = (init.method || 'GET').toUpperCase();
+        const isRequestObj = typeof Request !== 'undefined' && input instanceof Request;
+        const method = (init.method || (isRequestObj ? input.method : 'GET')).toUpperCase();
         const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
 
-        // Prepare enhanced headers
-        const headers = new Headers(init.headers || {});
+        // Merge Request headers (if any) with explicit init.headers
+        const headers = new Headers(init.headers || (isRequestObj ? input.headers : undefined));
 
         // Automatically inject Authorization Bearer token if present and not manually provided
         if (!headers.has('Authorization') && !headers.has('authorization')) {
@@ -51,20 +73,24 @@ if (typeof window !== 'undefined' && window.fetch) {
             }
         }
 
-        // Only intercept state-mutating HTTP methods for mutex & idempotency
-        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && url) {
-            const bodyStr = typeof init.body === 'string' ? init.body : (init.body ? JSON.stringify(init.body) : '');
+        const rawBody = init.body !== undefined ? init.body : undefined;
+        const isAuthRoute = typeof url === 'string' && /\/auth(\/|$|\?)/i.test(url);
+
+        // Deduplicate & idempotency-guard JSON/empty mutating requests outside /auth/*
+        if (
+            ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) &&
+            url &&
+            !isAuthRoute &&
+            !isBinaryOrStreamBody(rawBody)
+        ) {
+            const bodyStr = serializeBodyForSignature(rawBody);
             const requestSignature = `${method}:${url}:${bodyStr}`;
 
-            // Check if an identical mutating request is already actively in-flight
             if (inFlightRequests.has(requestSignature)) {
                 console.warn(`[API CLIENT] Suppressed duplicate click: In-flight mutex locked for ${method} ${url}`);
-                const inFlightPromise = inFlightRequests.get(requestSignature);
-                // Return a cloned response stream so multiple callers can read their response independently
-                return inFlightPromise.then((res) => (res && typeof res.clone === 'function' ? res.clone() : res));
+                return inFlightRequests.get(requestSignature).then(cloneResponseSafely);
             }
 
-            // Ensure Idempotency Key header is present
             if (!headers.has('X-Idempotency-Key')) {
                 const uniqueKey = `req_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
                 headers.set('X-Idempotency-Key', uniqueKey);
@@ -78,10 +104,9 @@ if (typeof window !== 'undefined' && window.fetch) {
 
             const fetchPromise = (async () => {
                 try {
-                    const response = await originalFetch(input, enhancedInit);
-                    return response;
+                    return await originalFetch(input, enhancedInit);
                 } finally {
-                    // Release mutex after request completes with a 350ms debounce window
+                    // Release mutex after request completes with a short debounce window
                     setTimeout(() => {
                         inFlightRequests.delete(requestSignature);
                     }, 350);
@@ -89,7 +114,8 @@ if (typeof window !== 'undefined' && window.fetch) {
             })();
 
             inFlightRequests.set(requestSignature, fetchPromise);
-            return fetchPromise;
+            // Always return cloned streams so concurrent callers never race on Response.bodyUsed
+            return fetchPromise.then(cloneResponseSafely);
         }
 
         const enhancedInit = {

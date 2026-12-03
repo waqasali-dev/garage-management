@@ -40,6 +40,8 @@ const DEMO_ACCOUNTS = [
     },
 ];
 
+const showDemoLogins = process.env.REACT_APP_SHOW_DEMO_LOGINS !== 'false';
+
 export default function StaffLogin() {
     const navigate = useNavigate();
     const { login } = useAuth();
@@ -208,6 +210,7 @@ export default function StaffLogin() {
             {/* ==================================================== */}
             {/* FLOATING QUICK DEMO LOGINS BUTTON & POPUP WIDGET     */}
             {/* ==================================================== */}
+            {showDemoLogins && (
             <aside className="demo-floating-container" aria-label="Demo Quick Access">
                 <button
                     type="button"
@@ -279,6 +282,7 @@ export default function StaffLogin() {
                     </div>
                 )}
             </aside>
+            )}
         </div>
     );
 }

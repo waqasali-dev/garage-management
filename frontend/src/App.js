@@ -61,7 +61,10 @@ export function RouteLoadingFallback() {
 
 // Smart Root Redirect based on user role
 function RootRedirect() {
-    const { isAuthenticated, role } = useAuth();
+    const { isAuthenticated, role, loading } = useAuth();
+    if (loading) {
+        return <RouteLoadingFallback />;
+    }
     if (!isAuthenticated) {
         return <Navigate to="/login" replace />;
     }

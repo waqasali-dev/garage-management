@@ -32,7 +32,7 @@ export default function MarkdownRenderer({ content = '' }) {
         const withPlaceholders = String(text).replace(/`([^`]+)`/g, (_, code) => {
             const idx = codePlaceholders.length;
             codePlaceholders.push(`<code class="md-inline-code">${escapeHtml(code)}</code>`);
-            return `\u0000MDCODE${idx}\u0000`;
+            return `\uE000MDCODE${idx}\uE000`;
         });
 
         // Escape raw HTML before applying safe markdown emphasis tags
@@ -42,7 +42,7 @@ export default function MarkdownRenderer({ content = '' }) {
             .replace(/\*(.*?)\*/g, '<em>$1</em>');
 
         // Restore escaped inline code spans
-        formatted = formatted.replace(/\u0000MDCODE(\d+)\u0000/g, (_, idx) => codePlaceholders[Number(idx)] || '');
+        formatted = formatted.replace(/\uE000MDCODE(\d+)\uE000/g, (_, idx) => codePlaceholders[Number(idx)] || '');
 
         return formatted;
     };
