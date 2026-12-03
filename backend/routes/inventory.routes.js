@@ -18,15 +18,17 @@ export const handleGetInventory = async (req, res) => {
             return res.json({ success: true, source: "redis", ...cached });
         }
 
-        // 2. Fetch workshop settings (currency and valuation_method)
+        // 2. Fetch workshop settings (currency, decimals, and valuation_method)
         let currSymbol = "$";
+        let currDecimals = 2;
         let valuationMethod = "fifo";
         try {
             const sRes = await pool.query(
-                "SELECT currency_symbol, COALESCE(valuation_method, 'fifo') AS valuation_method FROM workshop_settings WHERE id = 1"
+                "SELECT currency_symbol, currency_decimals, COALESCE(valuation_method, 'fifo') AS valuation_method FROM workshop_settings WHERE id = 1"
             );
             if (sRes.rows.length > 0) {
                 if (sRes.rows[0].currency_symbol) currSymbol = sRes.rows[0].currency_symbol;
+                if (Number.isInteger(sRes.rows[0].currency_decimals)) currDecimals = Math.max(0, Math.min(4, sRes.rows[0].currency_decimals));
                 if (sRes.rows[0].valuation_method) valuationMethod = sRes.rows[0].valuation_method;
             }
         } catch (e) {
@@ -86,7 +88,8 @@ export const handleGetInventory = async (req, res) => {
         // 4. Compute statuses, effective pricing by valuation method, and formatted currency
         const formattedItems = itemsResult.rows.map((item) => {
             const stock = parseInt(item.stock, 10) || 0;
-            const threshold = parseInt(item.reorder_threshold, 10) || 5;
+            const parsedThresh = parseInt(item.reorder_threshold, 10);
+            const threshold = Number.isNaN(parsedThresh) ? 5 : parsedThresh;
             const defaultUnitCost = parseFloat(item.unit_cost) || 0;
             const defaultSellingPrice = parseFloat(item.selling_price) || 0;
 
@@ -122,8 +125,8 @@ export const handleGetInventory = async (req, res) => {
                 statusType = "warning";
             }
 
-            const formattedUnitCost = isPrefixChar ? `${currSymbol}${effectiveUnitCostNum.toFixed(2)}` : `${currSymbol} ${effectiveUnitCostNum.toFixed(2)}`;
-            const formattedSellingPrice = isPrefixChar ? `${currSymbol}${effectiveSellingPriceNum.toFixed(2)}` : `${currSymbol} ${effectiveSellingPriceNum.toFixed(2)}`;
+            const formattedUnitCost = isPrefixChar ? `${currSymbol}${effectiveUnitCostNum.toFixed(currDecimals)}` : `${currSymbol} ${effectiveUnitCostNum.toFixed(currDecimals)}`;
+            const formattedSellingPrice = isPrefixChar ? `${currSymbol}${effectiveSellingPriceNum.toFixed(currDecimals)}` : `${currSymbol} ${effectiveSellingPriceNum.toFixed(currDecimals)}`;
 
             return {
                 part_id: item.part_id,
@@ -168,8 +171,8 @@ export const handleGetInventory = async (req, res) => {
         });
 
         const formattedTotalVal = isPrefixChar 
-            ? `${currSymbol}${totalVal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-            : `${currSymbol} ${totalVal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+            ? `${currSymbol}${totalVal.toLocaleString("en-US", { minimumFractionDigits: currDecimals, maximumFractionDigits: currDecimals })}`
+            : `${currSymbol} ${totalVal.toLocaleString("en-US", { minimumFractionDigits: currDecimals, maximumFractionDigits: currDecimals })}`;
 
         const kpiStats = {
             totalValue: formattedTotalVal,
@@ -248,11 +251,12 @@ router.get("/:id/details", async (req, res) => {
 
         // 2. Fetch Workshop Valuation Method & Currency
         const settRes = await pool.query(
-            "SELECT currency_symbol, currency_code, COALESCE(valuation_method, 'fifo') AS valuation_method FROM workshop_settings WHERE id = 1"
+            "SELECT currency_symbol, currency_code, currency_decimals, COALESCE(valuation_method, 'fifo') AS valuation_method FROM workshop_settings WHERE id = 1"
         );
-        const settings = settRes.rows[0] || { currency_symbol: "$", currency_code: "USD", valuation_method: "fifo" };
+        const settings = settRes.rows[0] || { currency_symbol: "$", currency_code: "USD", currency_decimals: 2, valuation_method: "fifo" };
         const valuationMethod = settings.valuation_method;
         const currSymbol = settings.currency_symbol || "$";
+        const currDecimals = Number.isInteger(settings.currency_decimals) ? Math.max(0, Math.min(4, settings.currency_decimals)) : 2;
 
         // 3. Fetch All Batches for this Part
         const batchesResult = await pool.query(
@@ -341,12 +345,11 @@ router.get("/:id/details", async (req, res) => {
 
         const weightedAvgCost = totalBatchStock > 0 ? (totalValuationCost / totalBatchStock) : parseFloat(part.unit_cost || 0);
 
-        // Next batch to be sold according to current valuation method:
+        // Next batch to be sold according to current valuation method (null for 'normal' catalog pricing):
         let nextBatchToSell = null;
         if (valuationMethod === "lifo") {
-            nextBatchToSell = batches.find((b) => b.quantity_remaining > 0); // already sorted DESC
-        } else {
-            // FIFO: reverse to find oldest with quantity_remaining > 0
+            nextBatchToSell = batches.find((b) => b.quantity_remaining > 0);
+        } else if (valuationMethod === "fifo") {
             const activeAsc = [...batches].reverse();
             nextBatchToSell = activeAsc.find((b) => b.quantity_remaining > 0);
         }
@@ -365,6 +368,7 @@ router.get("/:id/details", async (req, res) => {
                 },
                 valuation_method: valuationMethod,
                 currency_symbol: currSymbol,
+                currency_decimals: currDecimals,
                 batches,
                 price_history: priceHistory,
                 graph_timeline: graphTimeline,
@@ -372,10 +376,10 @@ router.get("/:id/details", async (req, res) => {
                     total_stock: totalBatchStock || parseInt(part.stock_quantity, 10),
                     active_batches_count: activeBatchesCount,
                     total_batches_count: batches.length,
-                    weighted_avg_cost: parseFloat(weightedAvgCost.toFixed(2)),
-                    next_selling_price: parseFloat(nextSellingPrice.toFixed(2)),
-                    next_cost_price: parseFloat(nextCostPrice.toFixed(2)),
-                    next_batch_number: nextBatchToSell ? nextBatchToSell.batch_number : "Standard",
+                    weighted_avg_cost: parseFloat(weightedAvgCost.toFixed(currDecimals)),
+                    next_selling_price: parseFloat(nextSellingPrice.toFixed(currDecimals)),
+                    next_cost_price: parseFloat(nextCostPrice.toFixed(currDecimals)),
+                    next_batch_number: nextBatchToSell ? nextBatchToSell.batch_number : (valuationMethod === "normal" ? "Catalog Pricing" : "Standard"),
                 },
             },
         });
@@ -402,8 +406,10 @@ router.post("/", requireRole(["admin"]), async (req, res) => {
     const targetName = (part_name || name || "").trim();
     const targetSku = (sku || "").trim().toUpperCase();
     const targetCategory = (category || "General Hardware").trim();
-    const initialStock = parseInt(stock_quantity || stock || 0, 10);
-    const threshold = parseInt(reorder_threshold || 5, 10);
+    const parsedInitialStock = parseInt(stock_quantity !== undefined ? stock_quantity : stock, 10);
+    const initialStock = Number.isNaN(parsedInitialStock) ? 0 : parsedInitialStock;
+    const parsedThreshold = parseInt(reorder_threshold, 10);
+    const threshold = Number.isNaN(parsedThreshold) ? 5 : Math.max(0, parsedThreshold);
     const unitCost = parseFloat(unit_cost) || 0.0;
     const sellingPrice = parseFloat(selling_price) || 0.0;
 
@@ -457,7 +463,7 @@ router.post("/", requireRole(["admin"]), async (req, res) => {
         // Create initial batch if stock > 0
         let batchId = null;
         if (initialStock > 0) {
-            const batchNum = `INIT-${targetSku}`;
+            const batchNum = `INIT-${targetSku}`.slice(0, 50);
             const bRes = await client.query(
                 `INSERT INTO inventory_batches (
                     part_id,
@@ -569,20 +575,29 @@ router.patch("/:id", requireRole(["admin"]), async (req, res) => {
                 stock_quantity = COALESCE($4, stock_quantity),
                 reorder_threshold = COALESCE($5, reorder_threshold),
                 unit_cost = COALESCE($6, unit_cost),
-                selling_price = COALESCE($7, selling_price)
+                selling_price = COALESCE($7, selling_price),
+                updated_at = CURRENT_TIMESTAMP
             WHERE part_id = $8
             RETURNING *;
         `;
 
         const newCost = unit_cost !== undefined ? parseFloat(unit_cost) : null;
         const newPrice = selling_price !== undefined ? parseFloat(selling_price) : null;
+        const parsedTargetStock = targetStock !== undefined ? parseInt(targetStock, 10) : null;
+        const parsedThreshold = reorder_threshold !== undefined ? parseInt(reorder_threshold, 10) : null;
+
+        if ((parsedTargetStock !== null && (isNaN(parsedTargetStock) || parsedTargetStock < 0))
+            || (parsedThreshold !== null && (isNaN(parsedThreshold) || parsedThreshold < 0))) {
+            await client.query("ROLLBACK");
+            return res.status(400).json({ error: "Stock quantity and reorder threshold must be non-negative integers." });
+        }
 
         const result = await client.query(query, [
             sku ? sku.trim().toUpperCase() : null,
             targetName ? targetName.trim() : null,
             category ? category.trim() : null,
-            targetStock !== undefined ? parseInt(targetStock, 10) : null,
-            reorder_threshold !== undefined ? parseInt(reorder_threshold, 10) : null,
+            parsedTargetStock,
+            parsedThreshold,
             newCost,
             newPrice,
             partId,
@@ -593,12 +608,29 @@ router.patch("/:id", requireRole(["admin"]), async (req, res) => {
         // Synchronize batch stock quantities if catalog stock_quantity was modified
         if (targetStock !== undefined) {
             const oldStock = parseInt(curPart.stock_quantity, 10) || 0;
-            const newStock = parseInt(targetStock, 10) || 0;
+            const newStock = parsedTargetStock;
             const diff = newStock - oldStock;
 
+            // Preserve any unbatched baseline stock before trigger recomputes SUM(quantity_remaining)
+            const batchMetaRes = await client.query(
+                "SELECT COUNT(*)::int AS batch_count, COALESCE(SUM(quantity_remaining), 0)::int AS batch_sum FROM inventory_batches WHERE part_id = $1;",
+                [partId]
+            );
+            const batchCount = batchMetaRes.rows[0]?.batch_count || 0;
+            if (batchCount === 0 && oldStock > 0) {
+                const legacyBatchNum = `INIT-${curPart.sku || partId}`.slice(0, 50);
+                await client.query(
+                    `INSERT INTO inventory_batches (
+                        part_id, batch_number, quantity_received, quantity_remaining,
+                        unit_cost, selling_price, received_date, notes
+                    )
+                    VALUES ($1, $2, $3, $3, $4, $5, CURRENT_TIMESTAMP, 'Baseline catalog stock preserved before manual adjustment');`,
+                    [partId, legacyBatchNum, oldStock, parseFloat(curPart.unit_cost) || 0, parseFloat(curPart.selling_price) || 0]
+                );
+            }
+
             if (diff > 0) {
-                // Stock increased manually: create an adjustment batch
-                const adjBatchNum = `ADJ-${updatedPart.sku}-${Date.now().toString().slice(-6)}`;
+                const adjBatchNum = `ADJ-${updatedPart.sku}-${Date.now().toString().slice(-6)}`.slice(0, 50);
                 await client.query(
                     `INSERT INTO inventory_batches (
                         part_id,
@@ -622,10 +654,14 @@ router.patch("/:id", requireRole(["admin"]), async (req, res) => {
                     ]
                 );
             } else if (diff < 0) {
-                // Stock decreased manually: deduct from remaining batches using FIFO
+                // Respect active valuation_method when manually deducting from batches
+                const valRes = await client.query("SELECT COALESCE(valuation_method, 'fifo') AS valuation_method FROM workshop_settings WHERE id = 1;");
+                const activeMethod = valRes.rows[0]?.valuation_method || "fifo";
+                const orderSql = activeMethod === "lifo" ? "ORDER BY created_at DESC, batch_id DESC" : "ORDER BY created_at ASC, batch_id ASC";
+
                 let toDeduct = Math.abs(diff);
                 const batchesRes = await client.query(
-                    "SELECT batch_id, quantity_remaining FROM inventory_batches WHERE part_id = $1 AND quantity_remaining > 0 ORDER BY received_date ASC FOR UPDATE;",
+                    `SELECT batch_id, quantity_remaining FROM inventory_batches WHERE part_id = $1 AND quantity_remaining > 0 ${orderSql} FOR UPDATE;`,
                     [partId]
                 );
 
@@ -640,7 +676,7 @@ router.patch("/:id", requireRole(["admin"]), async (req, res) => {
                 }
             }
 
-            // Fetch part with 100% synchronized stock quantity from database trigger
+            // Fetch part with synchronized stock quantity from database trigger
             const syncRes = await client.query(
                 "SELECT * FROM inventory_data WHERE part_id = $1;",
                 [partId]
