@@ -898,3 +898,16 @@ select:focus {
 .type-check-badge .material-symbols-outlined {
     font-size: 16px;
 }
+
+.spinning-icon {
+    animation: intakeSpin 1s linear infinite;
+}
+
+@keyframes intakeSpin {
+    from {
+        transform: rotate(0deg);
+    }
+    to {
+        transform: rotate(360deg);
+    }
+}

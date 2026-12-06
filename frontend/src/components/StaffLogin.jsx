@@ -194,8 +194,8 @@ export default function StaffLogin() {
 
                     {/* Submit Action */}
                     <button type="submit" className="submit-btn" disabled={isLoading}>
-                        <span className="material-symbols-outlined icon-sm">
-                            {isLoading ? 'hourglass_top' : 'login'}
+                        <span className={`material-symbols-outlined icon-sm ${isLoading ? 'login-spin' : ''}`}>
+                            {isLoading ? 'sync' : 'login'}
                         </span>
                         <span>{isLoading ? 'Verifying Credentials...' : 'Sign In to Portal'}</span>
                     </button>

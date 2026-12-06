@@ -266,8 +266,14 @@ export default function Dashboard() {
                     </div>
 
                     <div className="header-right">
-                        <button className="icon-btn" onClick={fetchDashboardData} title="Refresh Live Feeds">
-                            <RefreshIcon fontSize="small" />
+                        <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={fetchDashboardData}
+                            disabled={isLoading}
+                            title="Refresh Live Feeds"
+                        >
+                            <RefreshIcon className={isLoading ? 'refresh-spin' : ''} fontSize="small" />
                         </button>
 
                         <Link to="/intake" className="primary-action-btn" style={{ textDecoration: 'none' }}>

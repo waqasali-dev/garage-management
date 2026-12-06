@@ -182,8 +182,14 @@ export default function StaffDashboard() {
                             />
                         </div>
 
-                        <button className="icon-btn" onClick={fetchWorkOrders} title="Refresh Live Data">
-                            <RefreshIcon fontSize="small" />
+                        <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={fetchWorkOrders}
+                            disabled={isLoading}
+                            title="Refresh Live Data"
+                        >
+                            <RefreshIcon className={isLoading ? 'refresh-spin' : ''} fontSize="small" />
                         </button>
                     </div>
                 </header>

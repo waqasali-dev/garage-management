@@ -167,12 +167,31 @@
     transition: background-color 0.2s ease, transform 0.1s ease;
 }
 
-.submit-btn:hover {
+.submit-btn:hover:not(:disabled) {
     background-color: var(--accent-yellow-hover);
 }
 
-.submit-btn:active {
+.submit-btn:disabled {
+    opacity: 0.7;
+    cursor: wait;
+}
+
+.submit-btn:active:not(:disabled) {
     transform: scale(0.98);
+}
+
+.login-spin {
+    animation: loginSpin 1s linear infinite;
+}
+
+@keyframes loginSpin {
+    from {
+        transform: rotate(0deg);
+    }
+
+    to {
+        transform: rotate(360deg);
+    }
 }
 
 /* Footer Info */
@@ -283,8 +302,17 @@
 }
 
 @keyframes pulseDot {
-    0%, 100% { transform: scale(1); opacity: 1; }
-    50% { transform: scale(1.4); opacity: 0.6; }
+
+    0%,
+    100% {
+        transform: scale(1);
+        opacity: 1;
+    }
+
+    50% {
+        transform: scale(1.4);
+        opacity: 0.6;
+    }
 }
 
 .demo-fab-icon {
@@ -314,6 +342,7 @@
         opacity: 0;
         transform: translateY(12px) scale(0.96);
     }
+
     to {
         opacity: 1;
         transform: translateY(0) scale(1);
@@ -490,4 +519,4 @@
         width: 100%;
         max-width: 100%;
     }
-}
+}
