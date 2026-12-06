@@ -109,6 +109,37 @@
     gap: 12px;
 }
 
+.icon-btn {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 8px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: color 0.2s ease;
+}
+
+.icon-btn:hover:not(:disabled) {
+    color: var(--accent-yellow);
+}
+
+.icon-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.refresh-spin {
+    animation: histSpin 1s linear infinite;
+}
+
+@keyframes histSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+}
+
 .nav-link-btn {
     display: inline-flex;
     align-items: center;
@@ -576,6 +607,27 @@
 }
 
 @media (max-width: 768px) {
+    .vin-history-header {
+        height: auto;
+        min-height: 64px;
+        padding: 10px 14px;
+        flex-wrap: wrap;
+        gap: 10px;
+    }
+    .vin-history-header .header-left {
+        flex-wrap: wrap;
+        gap: 10px;
+        flex: 1;
+        min-width: 0;
+    }
+    .vin-search-form {
+        width: 100%;
+    }
+    .vin-search-form input {
+        width: 100%;
+        flex: 1;
+        min-width: 0;
+    }
     .hero-stats-grid {
         grid-template-columns: 1fr;
     }

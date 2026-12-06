@@ -17,7 +17,12 @@ export default function Sidebar({ isOpen, onClose }) {
     const { user, role, isAdmin, isStaff, isOwner, logout } = useAuth();
     const { openSettingsModal } = useCurrency();
 
+    const handleNavClick = () => {
+        if (onClose) onClose();
+    };
+
     const handleLogout = () => {
+        handleNavClick();
         logout();
         navigate('/login');
     };
@@ -49,6 +54,7 @@ export default function Sidebar({ isOpen, onClose }) {
         <NavLink
             to={to}
             end={end}
+            onClick={handleNavClick}
             className={({ isActive }) => `nav-item ${isNavItemActive(to, isActive) ? 'active' : ''}`}
         >
             {({ isActive }) => (
@@ -143,18 +149,26 @@ export default function Sidebar({ isOpen, onClose }) {
                     )}
                 </div>
 
-                {/* Bottom Section: Vehicle Intake Quick Action, User Identity & Logout */}
+                    {/* Bottom Section: Vehicle Intake Quick Action, User Identity & Logout */}
                 <div className="sidebar-footer">
                     {/* Prominent Vehicle Intake Quick Button */}
                     {(isAdmin || isStaff) && (
-                        <NavLink to="/intake" end className="sidebar-intake-btn" title="Intake new vehicle into workshop">
+                        <NavLink to="/intake" end onClick={handleNavClick} className="sidebar-intake-btn" title="Intake new vehicle into workshop">
                             <span className="material-symbols-outlined">add_circle</span>
                             <span>Vehicle Intake</span>
                             <span className="intake-key-badge">N</span>
                         </NavLink>
                     )}
                     {isOwner && (
-                        <NavLink to="/owner/cars?book=true" className="sidebar-intake-btn" style={{ background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', color: '#ffffff' }} title="Book a workshop appointment">
+                        <NavLink
+                            to="/owner/cars?book=true"
+                            onClick={handleNavClick}
+                            className={({ isActive }) =>
+                                `sidebar-intake-btn ${isNavItemActive('/owner/cars?book=true', isActive) ? 'active' : ''}`
+                            }
+                            style={{ background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', color: '#ffffff' }}
+                            title="Book a workshop appointment"
+                        >
                             <span className="material-symbols-outlined">calendar_month</span>
                             <span>Book Service</span>
                             <span className="intake-key-badge" style={{ background: 'rgba(0,0,0,0.2)' }}>B</span>
@@ -173,7 +187,7 @@ export default function Sidebar({ isOpen, onClose }) {
                                             {user.full_name || 'Active User'}
                                         </span>
                                         <span className={`sidebar-role-pill ${roleBadgeClass}`}>
-                                            {role.toUpperCase()}
+                                            {(role || 'user').toUpperCase()}
                                         </span>
                                     </div>
                                     <span className="sidebar-user-email" title={user.email}>

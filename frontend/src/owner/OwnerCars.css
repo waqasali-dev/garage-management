@@ -74,6 +74,7 @@
     border: 1px solid var(--border-glass);
     border-radius: 8px;
     padding: 0 36px 0 36px;
+    box-sizing: border-box;
     color: var(--text-main);
     font-family: 'Inter', system-ui, sans-serif;
     font-size: 13px;
@@ -121,6 +122,37 @@
     display: flex;
     align-items: center;
     gap: 12px;
+}
+
+.icon-btn {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 8px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: color 0.2s ease;
+}
+
+.icon-btn:hover:not(:disabled) {
+    color: var(--accent-yellow);
+}
+
+.icon-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.refresh-spin {
+    animation: ownerSpin 1s linear infinite;
+}
+
+@keyframes ownerSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
 }
 
 .header-action-btn {
@@ -612,6 +644,20 @@
 }
 
 @media (max-width: 768px) {
+    .owner-cars-header {
+        height: auto;
+        min-height: 64px;
+        flex-wrap: wrap;
+        gap: 10px;
+        padding: 10px 14px;
+    }
+
+    .header-search-wrap {
+        order: 3;
+        flex: 1 1 100%;
+        width: 100%;
+    }
+
     .cars-kpi-grid {
         grid-template-columns: 1fr;
     }
@@ -641,9 +687,17 @@
     transition: all 0.2s ease;
 }
 
-.btn-book-appointment-header:hover {
+.btn-book-appointment-header:hover:not(:disabled) {
     filter: brightness(1.1);
     transform: translateY(-1px);
+}
+
+.btn-book-appointment-header:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    filter: grayscale(0.35);
+    box-shadow: none;
+    transform: none;
 }
 
 .btn-book-card-secondary {

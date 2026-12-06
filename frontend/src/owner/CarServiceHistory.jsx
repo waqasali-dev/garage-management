@@ -173,9 +173,10 @@ export default function CarServiceHistory() {
                             type="button"
                             className="icon-btn"
                             onClick={() => fetchHistoryForVin(vinInput)}
+                            disabled={isLoading || !vinInput.trim()}
                             title="Refresh History Data"
                         >
-                            <RefreshIcon fontSize="small" />
+                            <RefreshIcon className={isLoading ? 'refresh-spin' : ''} fontSize="small" />
                         </button>
                     </div>
                 </header>

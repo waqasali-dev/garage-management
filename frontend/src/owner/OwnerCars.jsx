@@ -476,11 +476,13 @@ export default function OwnerCars() {
                         </button>
 
                         <button
+                            type="button"
                             className="icon-btn"
                             onClick={handleRefreshAll}
+                            disabled={isLoading}
                             title="Refresh Vehicles & Appointments"
                         >
-                            <RefreshIcon fontSize="small" />
+                            <RefreshIcon className={isLoading ? 'refresh-spin' : ''} fontSize="small" />
                         </button>
                     </div>
                 </header>
@@ -984,9 +986,14 @@ export default function OwnerCars() {
                                 )}
 
                                 {isSlotsLoading ? (
-                                    <div style={{ textAlign: 'center', padding: '16px', color: 'var(--text-muted)' }}>
-                                        Checking workshop slot availability...
-                                    </div>
+                                    <StyledLoading
+                                        variant="inline"
+                                        size="sm"
+                                        badge=""
+                                        subtitle=""
+                                        icon="schedule"
+                                        message="Checking workshop slot availability..."
+                                    />
                                 ) : !slotMeta.isOpen ? (
                                     <div style={{ textAlign: 'center', padding: '16px', color: '#f87171', background: 'rgba(239, 68, 68, 0.08)', borderRadius: '8px', border: '1px solid rgba(239, 68, 68, 0.2)' }}>
                                         {slotMeta.reason || 'Workshop is closed on this date. Please choose another operating day.'}
