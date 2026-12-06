@@ -209,9 +209,9 @@ export default function PartPriceGraphModal({
                 {/* Body */}
                 <div className="part-graph-modal-body">
                     {isLoading ? (
-                        <div style={{ padding: '60px 0' }}>
+                        <div style={{ padding: '40px 0' }}>
                             <StyledLoading
-                                variant="dashboard"
+                                variant="card"
                                 size="md"
                                 message="Loading price history & batch matrix..."
                                 subtitle="Querying all batches, unit costs & historical price adjustments"

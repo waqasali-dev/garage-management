@@ -91,6 +91,14 @@ export default function OwnerDetail() {
             <div className="owner-detail-layout">
                 <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} />
                 <div className="owner-detail-wrapper loading-center">
+                    <button
+                        type="button"
+                        className="mobile-menu-btn loading-mobile-menu"
+                        onClick={() => setIsSidebarOpen(true)}
+                        aria-label="Open Navigation Menu"
+                    >
+                        <MenuIcon fontSize="small" />
+                    </button>
                     <StyledLoading
                         message="Loading Client Profile & Vehicle History..."
                         subtitle="Syncing registered vehicles, invoices & service records from database"
@@ -107,8 +115,16 @@ export default function OwnerDetail() {
             <div className="owner-detail-layout">
                 <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} />
                 <div className="owner-detail-wrapper loading-center">
+                    <button
+                        type="button"
+                        className="mobile-menu-btn loading-mobile-menu"
+                        onClick={() => setIsSidebarOpen(true)}
+                        aria-label="Open Navigation Menu"
+                    >
+                        <MenuIcon fontSize="small" />
+                    </button>
                     <p style={{ color: 'var(--text-muted)', fontFamily: 'JetBrains Mono' }}>Client profile not found.</p>
-                    <button className="primary-btn" onClick={() => navigate('/owners')}>
+                    <button type="button" className="primary-btn" onClick={() => navigate('/owners')}>
                         Back to Owners Directory
                     </button>
                 </div>

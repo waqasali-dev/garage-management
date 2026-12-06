@@ -612,6 +612,14 @@ export default function WorkOrderExecution() {
             <div className="exec-layout">
                 <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} />
                 <div className="exec-wrapper loading-center">
+                    <button
+                        type="button"
+                        className="mobile-menu-btn loading-mobile-menu"
+                        onClick={() => setIsSidebarOpen(true)}
+                        aria-label="Open Navigation Menu"
+                    >
+                        <span className="material-symbols-outlined">menu</span>
+                    </button>
                     <StyledLoading
                         message="Loading Work Order Execution Workspace..."
                         subtitle="Initializing diagnostic telemetry, inspection items & repair tracker"
@@ -628,8 +636,16 @@ export default function WorkOrderExecution() {
             <div className="exec-layout">
                 <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} />
                 <div className="exec-wrapper loading-center">
-                    <p>Work Order Not Found</p>
-                    <button className="primary-btn" onClick={() => navigate('/staff/dashboard')}>
+                    <button
+                        type="button"
+                        className="mobile-menu-btn loading-mobile-menu"
+                        onClick={() => setIsSidebarOpen(true)}
+                        aria-label="Open Navigation Menu"
+                    >
+                        <span className="material-symbols-outlined">menu</span>
+                    </button>
+                    <p style={{ color: 'var(--text-muted)', fontFamily: 'JetBrains Mono' }}>Work Order Not Found</p>
+                    <button type="button" className="primary-btn" onClick={() => navigate('/staff/dashboard')}>
                         Back to Staff Dashboard
                     </button>
                 </div>
@@ -645,6 +661,14 @@ export default function WorkOrderExecution() {
                 {/* Header */}
                 <header className="exec-header">
                     <div className="header-left">
+                        <button
+                            type="button"
+                            className="mobile-menu-btn"
+                            onClick={() => setIsSidebarOpen(true)}
+                            aria-label="Open Navigation Menu"
+                        >
+                            <span className="material-symbols-outlined">menu</span>
+                        </button>
                         <button className="back-btn" onClick={() => navigate('/staff/dashboard')}>
                             <ArrowBackIcon fontSize="small" />
                             <span>Staff Dashboard</span>

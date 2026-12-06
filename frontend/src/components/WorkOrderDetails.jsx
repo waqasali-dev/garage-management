@@ -660,6 +660,14 @@ export default function WorkOrderDetails() {
             <div className="wo-details-layout">
                 <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} />
                 <div className="wo-details-wrapper loading-center">
+                    <button
+                        type="button"
+                        className="mobile-menu-btn loading-mobile-menu"
+                        onClick={() => setIsSidebarOpen(true)}
+                        aria-label="Open Menu"
+                    >
+                        <span className="material-symbols-outlined">menu</span>
+                    </button>
                     <StyledLoading
                         message="Loading Work Order details from database..."
                         subtitle="Retrieving vehicle service timeline, assigned technicians & parts checklist"
@@ -676,8 +684,16 @@ export default function WorkOrderDetails() {
             <div className="wo-details-layout">
                 <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} />
                 <div className="wo-details-wrapper loading-center">
+                    <button
+                        type="button"
+                        className="mobile-menu-btn loading-mobile-menu"
+                        onClick={() => setIsSidebarOpen(true)}
+                        aria-label="Open Menu"
+                    >
+                        <span className="material-symbols-outlined">menu</span>
+                    </button>
                     <p style={{ color: 'var(--text-muted)', fontFamily: 'JetBrains Mono' }}>Work order not found.</p>
-                    <button className="primary-btn" onClick={() => navigate('/work-orders')}>
+                    <button type="button" className="primary-btn" onClick={() => navigate('/work-orders')}>
                         Back to Work Orders
                     </button>
                 </div>
@@ -1990,9 +2006,14 @@ export default function WorkOrderDetails() {
                                     Select Bay Time Slot * {editScheduleForm.start_time && <span style={{ color: '#34d399' }}>({editScheduleForm.start_time} - {editScheduleForm.end_time})</span>}
                                 </label>
                                 {isSlotsLoading ? (
-                                    <div style={{ textAlign: 'center', padding: '12px', color: 'var(--text-muted)', fontSize: '12px' }}>
-                                        Loading open slots for selected bay & date...
-                                    </div>
+                                    <StyledLoading
+                                        variant="inline"
+                                        size="sm"
+                                        badge=""
+                                        subtitle=""
+                                        icon="schedule"
+                                        message="Loading open slots for selected bay & date..."
+                                    />
                                 ) : (
                                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(110px, 1fr))', gap: '8px', maxHeight: '140px', overflowY: 'auto', padding: '6px', background: 'rgba(0, 0, 0, 0.3)', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.08)' }}>
                                         {scheduleSlots.map((slot) => {

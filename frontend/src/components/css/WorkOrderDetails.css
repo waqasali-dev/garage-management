@@ -1155,9 +1155,24 @@
 }
 
 .loading-center {
+    display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 16px;
     min-height: 80vh;
+    min-height: 80dvh;
+    padding: 24px;
+    position: relative;
+}
+
+.loading-mobile-menu {
+    position: fixed;
+    top: 14px;
+    left: 14px;
+    z-index: 45;
+    background-color: rgba(22, 30, 24, 0.9);
+    border: 1px solid var(--border-glass);
 }
 
 /* Mobile Responsiveness Overrides */

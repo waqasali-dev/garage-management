@@ -261,6 +261,14 @@ export default function StaffDetail() {
             <div className="staff-detail-layout">
                 <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} />
                 <div className="staff-detail-wrapper loading-center">
+                    <button
+                        type="button"
+                        className="mobile-menu-btn loading-mobile-menu"
+                        onClick={() => setIsSidebarOpen(true)}
+                        aria-label="Open Navigation Menu"
+                    >
+                        <MenuIcon fontSize="small" />
+                    </button>
                     <StyledLoading
                         message="Loading Employee Profile & Managed Cars..."
                         subtitle="Syncing assigned vehicles, repair history, and bay shifts"
@@ -278,10 +286,18 @@ export default function StaffDetail() {
             <div className="staff-detail-layout">
                 <Sidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} />
                 <div className="staff-detail-wrapper loading-center">
+                    <button
+                        type="button"
+                        className="mobile-menu-btn loading-mobile-menu"
+                        onClick={() => setIsSidebarOpen(true)}
+                        aria-label="Open Navigation Menu"
+                    >
+                        <MenuIcon fontSize="small" />
+                    </button>
                     <p style={{ color: 'var(--text-muted)', fontFamily: 'JetBrains Mono' }}>
                         Employee profile not found.
                     </p>
-                    <button className="primary-btn" onClick={() => navigate(isAdmin ? '/staff' : '/staff/dashboard')}>
+                    <button type="button" className="primary-btn" onClick={() => navigate(isAdmin ? '/staff' : '/staff/dashboard')}>
                         {isAdmin ? 'Back to Staff Directory' : 'Back to Staff Hub'}
                     </button>
                 </div>

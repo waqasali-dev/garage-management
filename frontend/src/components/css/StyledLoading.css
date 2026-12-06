@@ -9,6 +9,7 @@
     box-sizing: border-box;
     width: 100%;
     text-align: center;
+    overflow: hidden;
     animation: fadeInLoader 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
     user-select: none;
 }
@@ -38,9 +39,37 @@
 
 .styled-loading-root.variant-inline {
     min-height: auto;
-    padding: 12px 16px;
+    padding: 12px 14px;
     flex-direction: row;
-    gap: 12px;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    border-radius: 10px;
+    background: rgba(28, 38, 30, 0.4);
+    border: 1px solid var(--border-glass, rgba(255, 255, 255, 0.08));
+}
+
+.styled-loading-root.variant-inline .loading-ambient-glow {
+    width: 100px;
+    height: 100px;
+    opacity: 0.45;
+}
+
+.styled-loading-root.variant-inline .loading-orbit-system {
+    margin-bottom: 0;
+    flex-shrink: 0;
+}
+
+.styled-loading-root.variant-inline .loading-content-wrap {
+    align-items: flex-start;
+    text-align: left;
+    padding: 0;
+    gap: 3px;
+}
+
+.styled-loading-root.variant-inline .loading-shimmer-track {
+    width: 100px;
+    margin-top: 4px;
 }
 
 /* Ambient Radial Glow */
@@ -303,5 +332,34 @@
     }
     100% {
         left: 140%;
+    }
+}
+
+@media (max-width: 768px) {
+    .styled-loading-root.variant-fullscreen {
+        min-height: 65vh;
+        min-height: 65dvh;
+        padding: 36px 16px;
+    }
+
+    .styled-loading-root.variant-card {
+        min-height: 220px;
+        padding: 28px 14px;
+    }
+
+    .loading-ambient-glow {
+        width: 200px;
+        height: 200px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .loading-ring-outer,
+    .loading-ring-inner,
+    .loading-emblem-core,
+    .loading-ambient-glow,
+    .loading-shimmer-bar,
+    .pulse-dot {
+        animation: none !important;
     }
 }
