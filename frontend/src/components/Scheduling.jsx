@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import Sidebar from './Sidebar';
+import StyledLoading from './StyledLoading';
 import CloseIcon from '@mui/icons-material/Close';
 import AddIcon from '@mui/icons-material/Add';
 import CalendarMonthIcon from '@mui/icons-material/CalendarMonth';
@@ -734,7 +735,16 @@ export default function Scheduling() {
 
                             {/* Task / Orders List */}
                             <div className="unscheduled-list">
-                                {sidebarTab === 'selected_day' ? (
+                                {isLoading ? (
+                                    <StyledLoading
+                                        variant="card"
+                                        size="sm"
+                                        badge={sidebarTab === 'selected_day' ? 'Day Schedule' : 'Intake Queue'}
+                                        icon="calendar_month"
+                                        message={sidebarTab === 'selected_day' ? 'Loading scheduled tasks...' : 'Loading unscheduled backlog...'}
+                                        subtitle="Syncing bay assignments and queued work orders"
+                                    />
+                                ) : sidebarTab === 'selected_day' ? (
                                     tasksForSelectedDay.length === 0 ? (
                                         <div className="empty-unscheduled">
                                             <CalendarMonthIcon style={{ fontSize: '36px', opacity: 0.4 }} />
@@ -963,7 +973,18 @@ export default function Scheduling() {
 
                             {/* Resource Rows / Bays */}
                             <div className="grid-body">
-                                {bays.map((bay) => {
+                                {isLoading ? (
+                                    <div style={{ padding: '24px' }}>
+                                        <StyledLoading
+                                            variant="card"
+                                            size="md"
+                                            badge="Bay Calendar"
+                                            icon="calendar_month"
+                                            message="Loading bay schedule matrix..."
+                                            subtitle="Syncing active repair bays, tasks, and booking slots"
+                                        />
+                                    </div>
+                                ) : bays.map((bay) => {
                                     const totalBayTasks = scheduledTasks.filter(
                                         (t) => (t.bay_assigned === bay.bay_id || t.bay_assigned === bay.id) &&
                                                weekDays.some((d) => d.fullDate === t.scheduled_date)
@@ -983,7 +1004,7 @@ export default function Scheduling() {
                                                 <div className="bay-load-bar" style={{ marginTop: '4px' }}>
                                                     <div
                                                         className={`load-fill ${bay.loadType || 'success'}`}
-                                                        style={{ width: bay.loadPercent || '30%' }}
+                                                        style={{ width: bay.loadPercent || (totalBayTasks > 0 ? `${Math.min(totalBayTasks * 18, 100)}%` : '0%') }}
                                                     ></div>
                                                 </div>
                                             </div>
@@ -1224,9 +1245,14 @@ export default function Scheduling() {
                                 </div>
 
                                 {isSlotsLoading ? (
-                                    <div style={{ textAlign: 'center', padding: '20px', color: 'var(--text-muted)' }}>
-                                        Loading available bay slots...
-                                    </div>
+                                    <StyledLoading
+                                        variant="inline"
+                                        size="sm"
+                                        badge=""
+                                        subtitle=""
+                                        icon="schedule"
+                                        message="Loading available bay slots..."
+                                    />
                                 ) : availableSlots.length === 0 ? (
                                     <div style={{ textAlign: 'center', padding: '20px', color: 'var(--text-muted)' }}>
                                         No slots available for this bay on this date.
@@ -1703,9 +1729,14 @@ export default function Scheduling() {
                                 </div>
 
                                 {isEditSlotsLoading ? (
-                                    <div style={{ textAlign: 'center', padding: '16px', color: 'var(--text-muted)' }}>
-                                        Loading bay shift slots...
-                                    </div>
+                                    <StyledLoading
+                                        variant="inline"
+                                        size="sm"
+                                        badge=""
+                                        subtitle=""
+                                        icon="schedule"
+                                        message="Loading bay shift slots..."
+                                    />
                                 ) : editSlots.length > 0 ? (
                                     <div className="slots-grid">
                                         {editSlots.map((slot, idx) => {

@@ -85,10 +85,27 @@
     cursor: pointer;
     padding: 8px;
     border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
     color: var(--accent-yellow);
+}
+
+.icon-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.spinning-icon {
+    animation: schedSpin 1s linear infinite;
+}
+
+@keyframes schedSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
 }
 
 .notification-badge {
@@ -934,14 +951,31 @@
 
 /* Mobile Responsiveness Overrides */
 @media (max-width: 1024px) {
+    .scheduling-main {
+        flex-direction: column-reverse;
+        overflow: visible;
+    }
+
     .unscheduled-sidebar {
-        display: none;
+        width: 100%;
+    }
+
+    .unscheduled-card {
+        max-height: 440px;
     }
 }
 
 @media (max-width: 768px) {
     .scheduling-wrapper {
         margin-left: 0;
+    }
+
+    .scheduling-header {
+        height: auto;
+        min-height: 64px;
+        padding: 10px 14px;
+        flex-wrap: wrap;
+        gap: 10px;
     }
 
     .mobile-menu-btn {

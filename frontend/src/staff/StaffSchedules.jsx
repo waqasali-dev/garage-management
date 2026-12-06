@@ -202,11 +202,13 @@ export default function StaffSchedules() {
 
                     <div className="header-right">
                         <button
+                            type="button"
                             className="icon-btn"
                             onClick={fetchSchedules}
+                            disabled={isLoading}
                             title="Refresh Schedules"
                         >
-                            <RefreshIcon fontSize="small" />
+                            <RefreshIcon className={isLoading ? 'refresh-spin' : ''} fontSize="small" />
                         </button>
 
                         <button
@@ -310,7 +312,7 @@ export default function StaffSchedules() {
                                     ) : loadError ? (
                                         <div className="empty-sched-state">
                                             <p style={{ color: '#f87171', fontWeight: 700 }}>{loadError}</p>
-                                            <button type="button" className="nav-arrow-btn" onClick={fetchSchedules}>
+                                            <button type="button" className="nav-arrow-btn" onClick={fetchSchedules} style={{ marginTop: '10px' }}>
                                                 Retry Loading Schedules
                                             </button>
                                         </div>
